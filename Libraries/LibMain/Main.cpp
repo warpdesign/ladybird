@@ -28,6 +28,11 @@ int return_code_for_errors()
 
 }
 
+#ifdef __poweros__
+// PowerOS gives the main thread the stack a program asks for here: Linux's 8 MiB, which LibJS's stack checks expect.
+extern "C" size_t const __poweros_stack_size = 8 * MiB;
+#endif
+
 int main(int argc, char** argv)
 {
     tzset();

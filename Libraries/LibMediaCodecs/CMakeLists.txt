@@ -121,7 +121,7 @@ if (ANDROID)
     target_include_directories(LibMediaCodecs PRIVATE ${FFMPEG_INCLUDE_DIRS})
     target_link_directories(LibMediaCodecs PRIVATE ${FFMPEG_LIBRARY_DIRS})
     target_link_libraries(LibMediaCodecs PRIVATE ${FFMPEG_LIBRARIES})
-elseif (LINUX)
+elseif (LINUX AND NOT POWEROS)
     # A system FFmpeg may be loaded beside the bundled one, so the bundled one is loaded with RTLD_LOCAL rather than
     # linked, which keeps its symbols from taking the place of the system one's.
     ladybird_use_bundled_ffmpeg_headers(LibMediaCodecs)

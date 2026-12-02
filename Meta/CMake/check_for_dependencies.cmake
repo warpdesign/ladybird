@@ -34,8 +34,8 @@ else()
 endif()
 
 # LibMediaCodecs loads these at runtime on Linux, rather than linking them, and the install rules ship them. CMake 3.25.0
-# also sets LINUX for Android, which links FFmpeg.
-if (LINUX AND NOT ANDROID)
+# also sets LINUX for Android, which links FFmpeg, as PowerOS does: it has no shared objects.
+if (LINUX AND NOT ANDROID AND NOT POWEROS)
     foreach (library IN ITEMS AVCODEC LIBSWRESAMPLE)
         # pkg-config leaves out the directory of a library in a default one, so the path it was resolved to is used.
         set(LADYBIRD_BUNDLED_${library}_LIBRARY "${${library}_LINK_LIBRARIES}")
@@ -132,6 +132,9 @@ pkg_check_modules(LIBPSL REQUIRED IMPORTED_TARGET libpsl)
 find_package(unofficial-angle CONFIG)
 if(unofficial-angle_FOUND)
     set(ANGLE_TARGETS unofficial::angle::libEGL unofficial::angle::libGLESv2)
+elseif (POWEROS)
+    # PowerOS has no GPU driver for ANGLE yet: the Compositor is built without WebGL.
+    set(ANGLE_TARGETS "")
 else()
     pkg_check_modules(angle REQUIRED IMPORTED_TARGET angle)
     set(ANGLE_TARGETS PkgConfig::angle)
