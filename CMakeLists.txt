@@ -132,10 +132,11 @@ endif()
 
 if (ENABLE_GUI_TARGETS)
     add_subdirectory(Services)
-    # UI/ is Ladybird's Qt UI, which is not PowerOS's: there the browser is the Hub's headless modes for now.
+    # UI/ is Ladybird's Qt UI, which is not PowerOS's: there the UI is UI/PowerOS, a window of the system's own.
     if (NOT POWEROS)
         add_subdirectory(UI)
     else()
+        add_subdirectory(UI/PowerOS)
         # The resources the UI puts beside the browser (fonts, themes, the about: pages...), in the build's
         # share/Lagom, where the Hub in its bin/ finds them.
         include(UI/cmake/ResourceFiles.cmake)
