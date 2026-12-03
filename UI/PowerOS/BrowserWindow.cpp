@@ -1139,8 +1139,9 @@ void BrowserWindow::draw_tabs()
     auto centre_x = plus_left + plus_width / 2;
     auto centre_y = height / 2;
     auto arm = max(3, height / 4);
-    fill(gb, rp, centre_x - arm, centre_y - 1, centre_x + arm + 1, centre_y + 1, bar_ink);
-    fill(gb, rp, centre_x - 1, centre_y - arm, centre_x + 1, centre_y + arm + 1, bar_ink);
+    // Two pixels thick, its middle between centre - 1 and centre: each arm reaches as far from there.
+    fill(gb, rp, centre_x - 1 - arm, centre_y - 1, centre_x + 1 + arm, centre_y + 1, bar_ink);
+    fill(gb, rp, centre_x - 1, centre_y - 1 - arm, centre_x + 1, centre_y + 1 + arm, bar_ink);
 
     EndDraw(gb, rp);
     QueueGadgetRefresh(s.intuition, s.tabs);
