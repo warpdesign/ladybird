@@ -25,7 +25,13 @@
 namespace WebView {
 
 // How long a helper gets to answer a request that the browser waits for.
+#if defined(AK_OS_POWEROS)
+// PowerOS loads a program whole from its disk before it runs - no pages brought in as they are touched - so a helper of
+// tens of MiB takes a while to answer, all the more on an emulated machine.
+constexpr inline auto helper_response_timeout = AK::Duration::from_seconds(120);
+#else
 constexpr inline auto helper_response_timeout = AK::Duration::from_seconds(30);
+#endif
 
 // When a helper that is asked now has to have answered. A helper that the user debugs gets as long as it takes.
 WEBVIEW_API MonotonicTime deadline_for_helper_response();
