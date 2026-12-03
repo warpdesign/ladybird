@@ -14,9 +14,9 @@ namespace Ladybird {
 
 class BrowserWindow;
 
-// The PowerOS UI's end of its connection to the Hub. It has one window, which shows one view; what the Hub tells of
-// that view goes to the window. What the Hub asks the UI for that it has no way to show yet - a dialog, a picker, the
-// clipboard - is answered at once, as declined or empty, so that nothing waits for it.
+// The PowerOS UI's end of its connection to the Hub. It has one window, whose tabs are views of the Hub's; what the
+// Hub tells of a view goes to its tab. What the Hub asks the UI for that it has no way to show yet - a picker, the
+// clipboard, a permission - is answered at once, as declined or empty, so that nothing waits for it.
 class HubConnection final
     : public IPC::ConnectionToServer<HubClientEndpoint, HubServerEndpoint>
     , public HubClientEndpoint {
@@ -35,11 +35,11 @@ public:
 
 private:
     template<typename Callback, typename Otherwise>
-    void with_window(u64 view_id, Callback callback, Otherwise otherwise);
+    void with_tab(u64 view_id, Callback callback, Otherwise otherwise);
     template<typename Callback>
-    void with_window(u64 view_id, Callback callback)
+    void with_tab(u64 view_id, Callback callback)
     {
-        with_window(view_id, move(callback), [] { });
+        with_tab(view_id, move(callback), [] { });
     }
 
     bool m_did_initialize { false };

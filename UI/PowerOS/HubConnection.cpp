@@ -45,10 +45,10 @@ void HubConnection::die()
 }
 
 template<typename Callback, typename Otherwise>
-void HubConnection::with_window(u64 view_id, Callback callback, Otherwise otherwise)
+void HubConnection::with_tab(u64 view_id, Callback callback, Otherwise otherwise)
 {
-    if (m_window && m_window->view_id() == view_id)
-        callback(*m_window);
+    if (auto* tab = m_window ? m_window->tab_for(view_id) : nullptr)
+        callback(*m_window, *tab);
     else
         otherwise();
 }
@@ -57,14 +57,20 @@ void HubConnection::crash_reports_changed() { }
 
 void HubConnection::request_finished(u64, bool, Optional<u32>, Vector<HTTP::Header>, ByteString) { }
 
+// A window of its own is a tab here: the UI has one window.
 void HubConnection::app_open_new_tab(Vector<URL::URL> urls)
 {
-    if (m_window && !urls.is_empty()) m_window->load(urls.first());
+    if (!m_window)
+        return;
+    if (urls.is_empty())
+        urls.append(URL::URL::about("newtab"sv));
+    for (size_t i = 0; i < urls.size(); ++i)
+        m_window->open_tab(urls[i], i == 0);
 }
 
 void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate)
 {
-    if (m_window && !urls.is_empty()) m_window->load(urls.first());
+    app_open_new_tab(move(urls));
 }
 
 void HubConnection::view_selected_text(u64, u64, Optional<ByteString>) { }
@@ -146,7 +152,8 @@ void HubConnection::app_focus_view_from_notification(u64) { }
 
 void HubConnection::app_open_url_in_new_tab_from_notification(URL::URL url, Optional<u64>, WebView::IsPrivate)
 {
-    if (m_window) m_window->load(url);
+    if (m_window)
+        m_window->open_tab(url, true);
 }
 
 void HubConnection::external_url_resolve_handler(u64 request_id, URL::URL)
@@ -167,24 +174,30 @@ void HubConnection::download_updated(Hub::DownloadState) { }
 
 void HubConnection::download_removed(u64, WebView::IsPrivate) { }
 
-void HubConnection::app_open_url_in_new_tab(URL::URL url, Web::HTML::ActivateTab, Optional<u64>, WebView::IsPrivate)
+void HubConnection::app_open_url_in_new_tab(URL::URL url, Web::HTML::ActivateTab activate_tab, Optional<u64>, WebView::IsPrivate)
 {
-    if (m_window) m_window->load(url);
+    if (m_window)
+        m_window->open_tab(url, activate_tab == Web::HTML::ActivateTab::Yes);
 }
 
 void HubConnection::app_open_url_in_new_window(URL::URL url, WebView::IsPrivate)
 {
-    if (m_window) m_window->load(url);
+    if (m_window)
+        m_window->open_tab(url, true);
 }
 
-void HubConnection::app_open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab, Optional<u64>, WebView::IsPrivate)
+// A navigation - a form posted to a new tab, say - goes to a new tab's view in place of its first page.
+void HubConnection::app_open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, Optional<u64>, WebView::IsPrivate)
 {
-    if (m_window) async_view_load_navigation(m_window->view_id(), move(navigation));
+    if (!m_window)
+        return;
+    auto& tab = m_window->open_tab(URL::URL::about("blank"sv), activate_tab == Web::HTML::ActivateTab::Yes);
+    async_view_load_navigation(tab.view_id, move(navigation));
 }
 
 void HubConnection::app_open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate)
 {
-    if (m_window) async_view_load_navigation(m_window->view_id(), move(navigation));
+    app_open_navigation_in_new_tab(move(navigation), Web::HTML::ActivateTab::Yes, {}, WebView::IsPrivate::No);
 }
 
 void HubConnection::app_set_clipboard_text(String, WebView::Application::ClipboardType) { }
@@ -208,12 +221,20 @@ void HubConnection::app_gpu_painting_changed(bool) { }
 
 void HubConnection::app_open_urls_in_new_tabs(Vector<URL::URL> urls)
 {
-    if (m_window && !urls.is_empty()) m_window->load(urls.first());
+    if (!m_window)
+        return;
+    for (size_t i = 0; i < urls.size(); ++i)
+        m_window->open_tab(urls[i], i == 0);
 }
 
 void HubConnection::app_activate_or_open_tab_with_url(URL::URL url)
 {
-    if (m_window) m_window->load(url);
+    if (!m_window)
+        return;
+    if (auto* tab = m_window->tab_with_url(url))
+        m_window->activate_tab(*tab);
+    else
+        m_window->open_tab(url, true);
 }
 
 void HubConnection::app_open_view_in_new_tab(u64, Optional<u64>, WebView::IsPrivate, Web::HTML::ActivateTab) { }
@@ -259,7 +280,13 @@ void HubConnection::view_visited_page(u64, URL::URL, Optional<String>, WebView::
 
 void HubConnection::view_visited_page_title_change(u64, URL::URL, String) { }
 
-void HubConnection::view_favicon_change(u64, Optional<Gfx::ShareableBitmap>) { }
+void HubConnection::view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon)
+{
+    RefPtr<Gfx::Bitmap> bitmap;
+    if (favicon.has_value() && favicon->is_valid())
+        bitmap = favicon->bitmap();
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_change_favicon(tab, move(bitmap)); });
+}
 
 void HubConnection::view_request_before_unload(u64 view_id, u64 answer_id, String)
 {
@@ -301,9 +328,14 @@ void HubConnection::view_request_date_picker(u64 view_id, Utf16String, Utf16Stri
 
 void HubConnection::view_request_dictionary_lookup(u64, WebView::DictionaryLookup, Gfx::IntPoint) { }
 
-void HubConnection::view_open_new_view(u64, u64 new_view_id, Hub::ViewState, Web::HTML::ActivateTab, Web::HTML::WebViewHints)
+// A page's window.open(), or a link to a new window: a tab beside the page's own.
+void HubConnection::view_open_new_view(u64 view_id, u64 new_view_id, Hub::ViewState new_view_state, Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints)
 {
-    async_destroy_view(new_view_id);
+    if (!m_window) {
+        async_destroy_view(new_view_id);
+        return;
+    }
+    m_window->adopt_view(view_id, new_view_id, new_view_state, activate_tab == Web::HTML::ActivateTab::Yes);
 }
 
 void HubConnection::view_update_zoom(u64) { }
@@ -314,42 +346,42 @@ void HubConnection::view_navigation_load_finish(u64, URL::URL) { }
 
 void HubConnection::view_install_backing_stores(u64 view_id, u64 page_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
 {
-    with_window(view_id, [&](auto& window) { window.did_install_backing_stores(page_id, move(bitmap_ids), move(backing_stores)); }, [&] { if (!bitmap_ids.is_empty()) async_release_backing_store(page_id, bitmap_ids[0]); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_install_backing_stores(tab, page_id, move(bitmap_ids), move(backing_stores)); }, [&] { if (!bitmap_ids.is_empty()) async_release_backing_store(page_id, bitmap_ids[0]); });
 }
 
 void HubConnection::view_add_backing_stores(u64 view_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
 {
-    with_window(view_id, [&](auto& window) { window.did_add_backing_stores(move(bitmap_ids), move(backing_stores)); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_add_backing_stores(tab, move(bitmap_ids), move(backing_stores)); });
 }
 
 void HubConnection::view_retire_backing_stores(u64 view_id, Vector<i32> bitmap_ids)
 {
-    with_window(view_id, [&](auto& window) { window.did_retire_backing_stores(bitmap_ids); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_retire_backing_stores(tab, bitmap_ids); });
 }
 
 void HubConnection::view_present_backing_store(u64 view_id, u64 page_id, i32 bitmap_id, Gfx::IntSize size, double device_pixel_ratio)
 {
-    with_window(view_id, [&](auto& window) { window.did_present_backing_store(page_id, bitmap_id, size, device_pixel_ratio); }, [&] { async_release_backing_store(page_id, bitmap_id); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_present_backing_store(tab, page_id, bitmap_id, size, device_pixel_ratio); }, [&] { async_release_backing_store(page_id, bitmap_id); });
 }
 
 void HubConnection::view_accept_presented_backing_store(u64 view_id, i32 bitmap_id, Gfx::IntRect damage_rect)
 {
-    with_window(view_id, [&](auto& window) { window.did_accept_backing_store(bitmap_id, damage_rect); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_accept_backing_store(tab, bitmap_id, damage_rect); });
 }
 
 void HubConnection::view_keep_front_backing_store_as_backup(u64 view_id)
 {
-    with_window(view_id, [&](auto& window) { window.backing_stores().keep_front_as_backup(); });
+    with_tab(view_id, [&](auto&, auto& tab) { tab.backing_stores.keep_front_as_backup(); });
 }
 
 void HubConnection::view_clear_backup_backing_store(u64 view_id)
 {
-    with_window(view_id, [&](auto& window) { window.backing_stores().clear_backup(); });
+    with_tab(view_id, [&](auto&, auto& tab) { tab.backing_stores.clear_backup(); });
 }
 
 void HubConnection::view_clear_backing_stores(u64 view_id)
 {
-    with_window(view_id, [&](auto& window) { window.backing_stores().clear(); });
+    with_tab(view_id, [&](auto&, auto& tab) { tab.backing_stores.clear(); });
 }
 
 void HubConnection::view_set_remote_layer(u64, Compositing::RemoteLayerHostHandle) { }
@@ -372,18 +404,21 @@ void HubConnection::view_release_input(u64, u64) { }
 
 void HubConnection::view_state_changed(u64 view_id, Hub::ViewState state)
 {
-    with_window(view_id, [&](auto& window) { window.did_change_state(state); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_change_state(tab, state); });
 }
 
 void HubConnection::view_load_start(u64) { }
 
 void HubConnection::view_load_finish(u64, URL::URL) { }
 
-void HubConnection::view_activate_tab(u64) { }
+void HubConnection::view_activate_tab(u64 view_id)
+{
+    with_tab(view_id, [&](auto& window, auto& tab) { window.activate_tab(tab); });
+}
 
 void HubConnection::view_close(u64 view_id)
 {
-    with_window(view_id, [&](auto& window) { window.quit(); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.close_tab(tab); });
 }
 
 void HubConnection::view_discard(u64) { }
@@ -394,17 +429,17 @@ void HubConnection::view_link_unhover(u64) { }
 
 void HubConnection::view_title_change(u64 view_id, Utf16String title)
 {
-    with_window(view_id, [&](auto& window) { window.did_change_title(title); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_change_title(tab, title); });
 }
 
 void HubConnection::view_url_change(u64 view_id, URL::URL url)
 {
-    with_window(view_id, [&](auto& window) { window.did_change_url(url); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_change_url(tab, url); });
 }
 
 void HubConnection::view_loading_state_change(u64 view_id, bool is_loading)
 {
-    with_window(view_id, [&](auto& window) { window.did_change_loading_state(is_loading); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_change_loading_state(tab, is_loading); });
 }
 
 void HubConnection::view_top_level_navigation_commit(u64) { }
@@ -421,28 +456,37 @@ void HubConnection::view_leave_tooltip_area(u64) { }
 
 void HubConnection::view_content_blocking_change(u64, WebView::ContentBlockingSnapshot) { }
 
-void HubConnection::view_request_alert(u64 view_id, Utf16String)
+void HubConnection::view_request_alert(u64 view_id, Utf16String message)
 {
-    async_view_alert_closed(view_id);
+    with_tab(view_id, [&](auto& window, auto& tab) { window.show_dialog(tab, Dialog::Kind::Alert, message, {}); }, [&] { async_view_alert_closed(view_id); });
 }
 
-void HubConnection::view_request_confirm(u64 view_id, Utf16String)
+void HubConnection::view_request_confirm(u64 view_id, Utf16String message)
 {
-    async_view_confirm_closed(view_id, false);
+    with_tab(view_id, [&](auto& window, auto& tab) { window.show_dialog(tab, Dialog::Kind::Confirm, message, {}); }, [&] { async_view_confirm_closed(view_id, false); });
 }
 
-void HubConnection::view_request_prompt(u64 view_id, Utf16String, Utf16String)
+void HubConnection::view_request_prompt(u64 view_id, Utf16String message, Utf16String default_value)
 {
-    async_view_prompt_closed(view_id, {});
+    with_tab(view_id, [&](auto& window, auto& tab) { window.show_dialog(tab, Dialog::Kind::Prompt, message, default_value); }, [&] { async_view_prompt_closed(view_id, {}); });
 }
 
-void HubConnection::view_request_set_prompt_text(u64, Utf16String) { }
+void HubConnection::view_request_set_prompt_text(u64 view_id, Utf16String text)
+{
+    with_tab(view_id, [&](auto& window, auto& tab) { window.set_dialog_text(tab, text); });
+}
 
 void HubConnection::view_before_browser_initiated_navigation(u64) { }
 
-void HubConnection::view_request_accept_dialog(u64) { }
+void HubConnection::view_request_accept_dialog(u64 view_id)
+{
+    with_tab(view_id, [&](auto& window, auto& tab) { window.accept_dialog(tab); });
+}
 
-void HubConnection::view_request_dismiss_dialog(u64) { }
+void HubConnection::view_request_dismiss_dialog(u64 view_id)
+{
+    with_tab(view_id, [&](auto& window, auto& tab) { window.dismiss_dialog(tab); });
+}
 
 void HubConnection::view_request_website_issue_report(u64) { }
 

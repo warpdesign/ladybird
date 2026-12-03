@@ -2,6 +2,7 @@
 # compiler finds) for the Hub's pages. The Hub runs as a process of its own, as with the Qt UI on Linux.
 add_executable(ladybird
     BrowserWindow.cpp
+    Dialog.cpp
     HubConnection.cpp
     main.cpp
 )

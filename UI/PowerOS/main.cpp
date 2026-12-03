@@ -5,12 +5,10 @@
  */
 
 #include <AK/Hex.h>
-#include <AK/LexicalPath.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
-#include <LibGfx/SystemTheme.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
 #include <LibMain/Main.h>
@@ -84,25 +82,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     OwnPtr<Ladybird::BrowserWindow> window = TRY(Ladybird::BrowserWindow::create({ 960, 640 }));
     hub->set_window(window.ptr());
 
-    auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
-    auto size = window->viewport_size();
-    auto view = hub->create_view({
-        .is_private = WebView::IsPrivate::No,
-        .device_pixel_ratio = 1.0,
-        .maximum_frames_per_second = 60,
-        .display_id = {},
-        .screen_shows_high_dynamic_range = false,
-        .system_theme = TRY(Gfx::load_system_theme(theme_path.string())),
-        .screen_rects = WebView::ViewImplementation::ScreenRects { .rects = { { 0, 0, size.width(), size.height() } }, .available_rects = { { 0, 0, size.width(), size.height() } }, .main_screen_index = 0 },
-        .owner_view_id = {},
-        .websites_prefer_dark = false,
-        .is_tab = true,
-    });
-    window->attach_view(view.view_id());
-
-    // What the browser was started with, or the new tab page.
+    // What the browser was started with, or the new tab page, each in a tab.
     auto const& urls = state.urls;
-    window->load(urls.is_empty() ? URL::URL::about("newtab"sv) : urls.first());
+    if (urls.is_empty())
+        window->open_tab(URL::URL::about("newtab"sv), true);
+    for (size_t i = 0; i < urls.size(); ++i)
+        window->open_tab(urls[i], i == 0);
     hub->async_ui_did_start();
 
     auto exit_status = event_loop.exec();
