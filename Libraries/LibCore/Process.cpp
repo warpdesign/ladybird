@@ -148,7 +148,7 @@ Process::~Process()
 {
 }
 
-#if defined(AK_OS_LINUX)
+#if defined(AK_OS_LINUX) && !defined(AK_OS_POWEROS)
 static Optional<int> run_file_actions_in_child(ReadonlySpan<ProcessSpawnOptions::FileActionType> file_actions)
 {
     for (auto const& file_action : file_actions) {
@@ -463,8 +463,9 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
     auto environment = environment_for_child(options, inherited_handles_entry);
     auto file_actions = file_actions_for(options);
 
-#if defined(AK_OS_LINUX)
+#if defined(AK_OS_LINUX) && !defined(AK_OS_POWEROS)
     // NB: posix_spawn() cannot ask for the parent death signal, and it cannot close the descriptors that nobody declared.
+    //     PowerOS has neither clone() nor fork(): it spawns as the other systems do.
     return Process { TRY(fork_and_exec(options, file_actions, argv_list.get(), environment_pointer(environment))) };
 #endif
 

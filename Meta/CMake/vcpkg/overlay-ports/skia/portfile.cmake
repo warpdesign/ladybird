@@ -304,9 +304,12 @@ if(VCPKG_TARGET_IS_WINDOWS)
 elseif(VCPKG_TARGET_IS_ANDROID)
     string(APPEND OPTIONS " ndk=\"${VCPKG_DETECTED_CMAKE_ANDROID_NDK}\" ndk_api=${VCPKG_DETECTED_CMAKE_SYSTEM_VERSION}")
 else()
+    # The archiver CMake found as well: GN's default is the host's ar, which on macOS leaves another system's
+    # objects out of the archives it makes when it cross-compiles.
     string(APPEND OPTIONS " \
         cc=\"${VCPKG_DETECTED_CMAKE_C_COMPILER}\" \
-        cxx=\"${VCPKG_DETECTED_CMAKE_CXX_COMPILER}\"")
+        cxx=\"${VCPKG_DETECTED_CMAKE_CXX_COMPILER}\" \
+        ar=\"${VCPKG_DETECTED_CMAKE_AR}\"")
 endif()
 
 string_to_gn_list(SKIA_C_FLAGS_DBG "${VCPKG_COMBINED_C_FLAGS_DEBUG}")

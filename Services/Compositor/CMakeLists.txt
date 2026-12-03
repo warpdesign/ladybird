@@ -15,7 +15,6 @@ set(SOURCES
     ConnectionFromClient.cpp
     ConnectionFromPresentation.cpp
     ConnectionFromWebContent.cpp
-    OpenGLContext.cpp
     PaintingSurface.cpp
     PresentableSurface.cpp
     RenderClockConnection.cpp
@@ -42,6 +41,13 @@ target_link_libraries(compositor_core INTERFACE LibGfx)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(compositor_core INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core)
+
+# Without ANGLE (PowerOS, for now) there is no OpenGL ES, and no WebGL.
+if (ANGLE_TARGETS)
+    list(APPEND SOURCES OpenGLContext.cpp)
+else()
+    list(APPEND SOURCES OpenGLContextNone.cpp)
+endif()
 
 add_library(compositorservice STATIC ${SOURCES} ${GENERATED_SOURCES})
 ladybird_generated_sources(compositorservice)

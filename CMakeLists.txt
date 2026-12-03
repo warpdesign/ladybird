@@ -132,10 +132,22 @@ endif()
 
 if (ENABLE_GUI_TARGETS)
     add_subdirectory(Services)
-    add_subdirectory(UI)
+    # UI/ is Ladybird's Qt UI, which is not PowerOS's: there the browser is the Hub's headless modes for now.
+    if (NOT POWEROS)
+        add_subdirectory(UI)
+    else()
+        # The resources the UI puts beside the browser (fonts, themes, the about: pages...), in the build's
+        # share/Lagom, where the Hub in its bin/ finds them.
+        include(UI/cmake/ResourceFiles.cmake)
+        add_custom_target(poweros_resources ALL)
+        copy_resources_to_build("${CMAKE_BINARY_DIR}/share/Lagom" poweros_resources)
+    endif()
 
     include(check_skia_confinement)
-    set(processes_without_skia ${ladybird_helper_processes} ladybird WebDriver)
+    set(processes_without_skia ${ladybird_helper_processes} WebDriver)
+    if (TARGET ladybird)
+        list(APPEND processes_without_skia ladybird)
+    endif()
     list(REMOVE_ITEM processes_without_skia Compositor)
     ladybird_check_skia_confinement(${processes_without_skia})
 endif()

@@ -87,6 +87,12 @@
 #    define AK_OS_LINUX
 #endif
 
+// PowerOS runs Linux programs on its own kernel, through musl and a layer that answers Linux's system calls, so it is
+// also AK_OS_LINUX; this tells it apart where what Linux does cannot be done there (fork, clone, /proc, seccomp).
+#if defined(__poweros__)
+#    define AK_OS_POWEROS
+#endif
+
 #if defined(__APPLE__) && defined(__MACH__) && !defined(__IOS__)
 #    define AK_OS_MACOS
 #    define AK_OS_BSD_GENERIC

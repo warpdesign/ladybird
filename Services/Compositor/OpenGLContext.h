@@ -20,7 +20,8 @@
 
 class SkImage;
 
-#if defined(AK_OS_MACOS) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES)
+// Not on PowerOS, which has no ANGLE for OpenGL ES yet (OpenGLContextNone.cpp).
+#if (defined(AK_OS_MACOS) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES)) && !defined(AK_OS_POWEROS)
 #    define ENABLE_WEBGL
 #endif
 
