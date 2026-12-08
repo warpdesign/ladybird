@@ -15,6 +15,7 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/Forward.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/Cursor.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/SharedImage.h>
 #include <LibURL/URL.h>
@@ -61,6 +62,14 @@ public:
 
     // The page's alert(), confirm() or prompt() while it is up.
     OwnPtr<Dialog> dialog;
+
+    // The pointer the page asks for where the pointer is over it.
+    Gfx::Cursor cursor { Gfx::StandardCursor::Arrow };
+
+    // The page's process was lost: what the tab shows in its place until it is reloaded. Ended for the memory it
+    // took, or crashed.
+    bool shows_crash { false };
+    bool crashed_for_memory { false };
 };
 
 // A browser window of PowerOS's own, made of the system's gadgets (<poweros/sys.h>).
@@ -116,6 +125,9 @@ public:
     void did_change_loading_state(Tab&, bool);
     void did_change_state(Tab&, Hub::ViewState const&);
     void did_change_favicon(Tab&, RefPtr<Gfx::Bitmap>);
+    void did_change_cursor(Tab&, Gfx::Cursor const&);
+    void did_crash(Tab&, bool for_memory);
+    void did_change_crash_overlay(Tab&, bool active);
 
     void show_dialog(Tab&, Dialog::Kind, Utf16String const& message, Utf16String const& default_text);
     void accept_dialog(Tab&);
@@ -155,6 +167,9 @@ private:
     void handle_strip_release();
     void make_icon(Tab&);
 
+    void draw_crash_page();
+    void update_pointer();
+
     void release_backing_store(u64 page_id, i32 bitmap_id);
     void schedule_frame_flush();
     void flush_frame();
@@ -193,6 +208,8 @@ private:
     int m_spinner_step { -1 };
 
     Gfx::IntPoint m_pointer;
+    // Whether the pointer is over the page, which shows the pointer the page asks for; elsewhere it is the system's.
+    bool m_pointer_over_page { false };
     bool m_canvas_pressed { false };
     Web::UIEvents::MouseButton m_held_mouse_buttons { Web::UIEvents::MouseButton::None };
     Web::UIEvents::MouseButton m_last_pressed_mouse_button { Web::UIEvents::MouseButton::None };

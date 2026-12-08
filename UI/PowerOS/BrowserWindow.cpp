@@ -47,7 +47,7 @@ static constexpr int page_top = 1;
 static constexpr int edge_width = 4;
 static constexpr int tab_maximum_width = 220;
 static constexpr int tab_padding = 8;
-static constexpr int tab_radius = 5;
+static constexpr int tab_radius = 7;
 static constexpr int icon_maximum_size = 16;
 // A tab this wide shows its close box whether the pointer is over it or not.
 static constexpr int tab_width_with_close = 110;
@@ -148,6 +148,24 @@ struct BrowserWindow::System {
     u32 font_baseline { 0 };
     u32 font_height { 0 };
 
+    // The tabs' picture is drawn here first, off the screen, and put in the bar's canvas in one copy: the canvas is
+    // shown by intuition's task whenever it likes, which is never to catch the picture half drawn.
+    rtg_Surface* strip_picture { nullptr };
+    RastPort* strip_picture_rp { nullptr };
+    int strip_picture_width { 0 };
+    int strip_picture_height { 0 };
+
+    // The pointers the page can ask for that the system has none of: a hand over a link, a beam over text.
+    struct PointerPicture {
+        rtg_Surface surface {};
+        Vector<u32> pixels;
+        Object* object { nullptr };
+    };
+    PointerPicture hand_pointer;
+    PointerPicture text_pointer;
+    // Which the window has: what update_pointer() set last.
+    int pointer_shown { -1 };
+
     // What intuition keeps pointers to.
     char screen_title[256] { "Ladybird" };
     char address_text[4096] {};
@@ -194,6 +212,11 @@ struct BrowserWindow::System {
     // The line in the canvas's first row.
     void draw_rule(RastPort* rp) const;
 
+    // The picture the tabs are drawn in, `width` by `height`, made again when the bar is another size; null with no
+    // memory for it.
+    RastPort* strip_picture_of(RastPort* shown, int width, int height);
+    void free_strip_picture();
+
     Pen pen(unsigned which) const
     {
         if (!draw_info || which >= draw_info->num_pens)
@@ -206,6 +229,11 @@ struct BrowserWindow::System {
         // The window detaches its gadgets as it closes; the border's are ours to dispose of after.
         if (window_object)
             DisposeObject(intuition, window_object);
+        for (auto* picture : { &hand_pointer, &text_pointer }) {
+            if (picture->object)
+                DisposeObject(intuition, picture->object);
+        }
+        free_strip_picture();
         if (tabs)
             DisposeObject(intuition, tabs);
         for (auto* object : buttons) {
@@ -267,19 +295,79 @@ static void fill(GraphicsBase* gb, RastPort* rp, int left, int top, int right, i
     RectFill(gb, rp, &area);
 }
 
-static void fill_round(GraphicsBase* gb, RastPort* rp, int left, int top, int right, int bottom, int radius, Pen pen)
-{
-    if (right <= left || bottom <= top)
-        return;
-    set_pen(gb, rp, pen);
-    graphics_Rect area { left, top, right, bottom };
-    FillRoundRect(gb, rp, &area, static_cast<u32>(radius));
-}
-
 static void line(GraphicsBase* gb, RastPort* rp, int x0, int y0, int x1, int y1)
 {
     Move(gb, rp, x0, y0);
     Draw(gb, rp, x1, y1);
+}
+
+// A box with round corners whose curves are smooth: each pixel of a corner is the shape's colours and `under`, what
+// is beneath it, in the parts of it the shape covers, sampled at four by four points. With an `outline`, the box's
+// edge is a line of that colour a pixel wide round the `inside`. The bottom corners are square unless `round_bottom`.
+static void fill_smooth_round(GraphicsBase* gb, RastPort* rp, int left, int top, int right, int bottom, int radius, Pen under, Pen inside, Optional<Pen> outline = {}, bool round_bottom = false)
+{
+    auto width = right - left;
+    auto height = bottom - top;
+    if (width <= 0 || height <= 0)
+        return;
+    radius = clamp(radius, 1, max(1, min(width / 2, round_bottom ? height / 2 : height)));
+    auto straight_top = top + radius;
+    auto straight_bottom = round_bottom ? bottom - radius : bottom;
+
+    // What is not a corner.
+    if (outline.has_value()) {
+        fill(gb, rp, left + radius, top, right - radius, top + 1, *outline);
+        fill(gb, rp, left, straight_top, left + 1, straight_bottom, *outline);
+        fill(gb, rp, right - 1, straight_top, right, straight_bottom, *outline);
+        fill(gb, rp, left + radius, top + 1, right - radius, straight_top, inside);
+        fill(gb, rp, left + 1, straight_top, right - 1, straight_bottom, inside);
+        if (round_bottom) {
+            fill(gb, rp, left + radius, bottom - 1, right - radius, bottom, *outline);
+            fill(gb, rp, left + radius, straight_bottom, right - radius, bottom - 1, inside);
+        }
+    } else {
+        fill(gb, rp, left + radius, top, right - radius, straight_top, inside);
+        fill(gb, rp, left, straight_top, right, straight_bottom, inside);
+        if (round_bottom)
+            fill(gb, rp, left + radius, straight_bottom, right - radius, bottom, inside);
+    }
+
+    // The corners, each a square of the radius about the centre of its curve.
+    Vector<u32, 32 * 32> pixels;
+    pixels.resize(radius * radius);
+    auto outer = static_cast<float>(radius);
+    auto inner = static_cast<float>(radius - 1);
+    auto corner = [&](int corner_left, int corner_top, int centre_x, int centre_y) {
+        for (int y = 0; y < radius; ++y) {
+            for (int x = 0; x < radius; ++x) {
+                u32 in_shape = 0;
+                u32 in_inside = 0;
+                for (int sy = 0; sy < 4; ++sy) {
+                    for (int sx = 0; sx < 4; ++sx) {
+                        auto dx = static_cast<float>(corner_left + x - centre_x) + (static_cast<float>(sx) + 0.5f) / 4;
+                        auto dy = static_cast<float>(corner_top + y - centre_y) + (static_cast<float>(sy) + 0.5f) / 4;
+                        auto distance = dx * dx + dy * dy;
+                        if (distance > outer * outer)
+                            continue;
+                        ++in_shape;
+                        if (!outline.has_value() || distance <= inner * inner)
+                            ++in_inside;
+                    }
+                }
+                auto edge = outline.value_or(inside);
+                auto part = [&](int shift) { return (channel(under, shift) * (16 - in_shape) + channel(edge, shift) * (in_shape - in_inside) + channel(inside, shift) * in_inside) / 16; };
+                pixels[y * radius + x] = 0xFF000000 | part(16) << 16 | part(8) << 8 | part(0);
+            }
+        }
+        graphics_Rect area { corner_left, corner_top, corner_left + radius, corner_top + radius };
+        WritePixelArray(gb, rp, reinterpret_cast<u8 const*>(pixels.data()), static_cast<u32>(radius * 4), PixelFormat_bgra32, 0, 0, &area);
+    };
+    corner(left, top, left + radius, top + radius);
+    corner(right - radius, top, right - radius, top + radius);
+    if (round_bottom) {
+        corner(left, bottom - radius, left + radius, bottom - radius);
+        corner(right - radius, bottom - radius, right - radius, bottom - radius);
+    }
 }
 
 // The window's backfill: what is uncovered of it, and the ground its gadgets stand on, in its ground colour. Called
@@ -306,6 +394,43 @@ static uintptr_t paint_ground(Hook* hook, void* object, void* message)
 void BrowserWindow::System::draw_rule(RastPort* rp) const
 {
     fill(graphics, rp, 0, 0, canvas_size().width(), page_top, mix(ground, ink, 48));
+}
+
+RastPort* BrowserWindow::System::strip_picture_of(RastPort* shown, int width, int height)
+{
+    if (strip_picture && strip_picture_width == width && strip_picture_height == height)
+        return strip_picture_rp;
+    free_strip_picture();
+    if (width <= 0 || height <= 0)
+        return nullptr;
+    // In the canvas's own format, so that the copy is a plain one.
+    TagItem bitmap_tags[] = { tag(BMTAG_Width, width), tag(BMTAG_Height, height), tag(BMTAG_Friend, shown), tag_end() };
+    strip_picture = AllocBitMapTagList(graphics, bitmap_tags);
+    if (!strip_picture)
+        return nullptr;
+    TagItem rp_tags[] = { tag(RPTAG_Surface, strip_picture), tag_end() };
+    strip_picture_rp = CreateRastPortTagList(graphics, rp_tags);
+    if (!strip_picture_rp) {
+        free_strip_picture();
+        return nullptr;
+    }
+    TagItem font_tags[] = { tag(RPTAG_Font, draw_info->font), tag_end() };
+    SetRPAttrs(graphics, strip_picture_rp, font_tags);
+    strip_picture_width = width;
+    strip_picture_height = height;
+    return strip_picture_rp;
+}
+
+void BrowserWindow::System::free_strip_picture()
+{
+    if (strip_picture_rp)
+        FreeRastPort(graphics, strip_picture_rp);
+    if (strip_picture)
+        graphics_FreeBitMap(graphics, strip_picture);
+    strip_picture_rp = nullptr;
+    strip_picture = nullptr;
+    strip_picture_width = 0;
+    strip_picture_height = 0;
 }
 
 // What the address ends with when a shortcut of the browser's is typed in it: this and the key's letter, with this
@@ -439,6 +564,101 @@ static uintptr_t dispatch_button_image(Hook* hook, void* object, void* message)
     default:
         return SendSuperMessage(s.intuition, cl, o, msg);
     }
+}
+
+// --- The pointers ----------------------------------------------------------------------------------------------------
+
+// The pointers drawn as the system draws its own arrow (intuition's input/pointer.zig), a row to a string: `.` clear,
+// `X` its grey outline, `o` white.
+static constexpr char const* hand_rows[] = {
+    ".....XX...........",
+    "....XooX..........",
+    "....XooX..........",
+    "....XooX..........",
+    "....XooX..........",
+    "....XooXXX........",
+    "....XooXooXXX.....",
+    "....XooXooXooXX...",
+    ".XX.XooXooXooXoX..",
+    "XooXXooooooooXooX.",
+    "XoooXoooooooooooX.",
+    ".XooXoooooooooooX.",
+    "..XoooooooooooooX.",
+    "..XooooooooooooX..",
+    "...XoooooooooooX..",
+    "...XooooooooooX...",
+    "....XoooooooooX...",
+    "....XoooooooooX...",
+    "....XXXXXXXXXXX...",
+};
+// Its point the tip of the finger.
+static constexpr int hand_hot_x = 5;
+static constexpr int hand_hot_y = 0;
+
+static constexpr char const* text_rows[] = {
+    "XXXX.XXXX",
+    "XoooXoooX",
+    "XXXXoXXXX",
+    "...XoX...",
+    "...XoX...",
+    "...XoX...",
+    "...XoX...",
+    "...XoX...",
+    "...XoX...",
+    "...XoX...",
+    "...XoX...",
+    "...XoX...",
+    "...XoX...",
+    "...XoX...",
+    "XXXXoXXXX",
+    "XoooXoooX",
+    "XXXX.XXXX",
+};
+// Its point the middle of the beam.
+static constexpr int text_hot_x = 4;
+static constexpr int text_hot_y = 8;
+
+// A pointer object of a picture drawn in rows; none with no memory for it.
+template<size_t row_count>
+static void make_pointer(BrowserWindow::System& s, BrowserWindow::System::PointerPicture& picture, char const* const (&rows)[row_count], int hot_x, int hot_y)
+{
+    auto width = __builtin_strlen(rows[0]);
+    auto height = row_count;
+    picture.pixels.resize(width * height);
+    for (size_t y = 0; y < height; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+            u32 pixel = 0;
+            switch (rows[y][x]) {
+            case 'X':
+                pixel = 0xFF575757;
+                break;
+            case 'o':
+                pixel = 0xFFFFFFFF;
+                break;
+            default:
+                break;
+            }
+            // In memory as rgba32 is: red, green, blue and coverage, a byte each.
+            auto* bytes = reinterpret_cast<u8*>(&picture.pixels[y * width + x]);
+            bytes[0] = static_cast<u8>(pixel >> 16);
+            bytes[1] = static_cast<u8>(pixel >> 8);
+            bytes[2] = static_cast<u8>(pixel);
+            bytes[3] = static_cast<u8>(pixel >> 24);
+        }
+    }
+    picture.surface.pixels = reinterpret_cast<u8*>(picture.pixels.data());
+    picture.surface.width = static_cast<u32>(width);
+    picture.surface.height = static_cast<u32>(height);
+    picture.surface.pitch = static_cast<u32>(width * 4);
+    picture.surface.size_bytes = width * height * 4;
+    picture.surface.format = PixelFormat_rgba32;
+    TagItem tags[] = {
+        tag(POINTERA_BitMap, &picture.surface),
+        tag(POINTERA_XOffset, -hot_x),
+        tag(POINTERA_YOffset, -hot_y),
+        tag_end(),
+    };
+    picture.object = NewObjectTagList(s.intuition, nullptr, POINTERCLASS, tags);
 }
 
 // --- The window ------------------------------------------------------------------------------------------------------
@@ -686,6 +906,9 @@ ErrorOr<NonnullOwnPtr<BrowserWindow>> BrowserWindow::create(Gfx::IntSize size)
         SetRPAttrs(gb, tabs_rp, font_tags);
     }
 
+    make_pointer(s, s.hand_pointer, hand_rows, hand_hot_x, hand_hot_y);
+    make_pointer(s, s.text_pointer, text_rows, text_hot_x, text_hot_y);
+
     return adopt_own(*new BrowserWindow(move(system), move(system_theme)));
 }
 
@@ -902,15 +1125,17 @@ void BrowserWindow::show_tab_state()
     TagItem reload_tags[] = { tag(GA_Text, tab.loading ? "Stop" : "Reload"), tag_end() };
     SetGadgetAttrsTagList(s.intuition, s.reload, s.window, reload_tags);
 
-    // Pages name the site in their titles already, Ladybird's own pages too.
-    auto title = tab.title.is_empty() ? ByteString("Ladybird"sv) : ByteString::formatted("{} - Ladybird", tab.title);
+    // The page's title alone: pages name their site in it already, Ladybird's own pages too.
+    auto title = tab.title.is_empty() ? ByteString("Ladybird"sv) : tab.title;
     auto title_length = min(title.length(), sizeof(s.screen_title) - 1);
     __builtin_memcpy(s.screen_title, title.characters(), title_length);
     s.screen_title[title_length] = 0;
     SetWindowTitles(s.intuition, s.window, TITLE_UNCHANGED, s.screen_title);
 
-    // Its last frame, or nothing until it has one.
-    if (tab.backing_stores.displayed_frame().has_value()) {
+    // What the page's lost process left, its last frame, or nothing until it has one.
+    if (tab.shows_crash) {
+        draw_crash_page();
+    } else if (tab.backing_stores.displayed_frame().has_value()) {
         flush_frame();
     } else if (auto* rp = reinterpret_cast<RastPort*>(s.attr(CANVAS_RastPort, s.canvas))) {
         auto size = s.canvas_size();
@@ -918,6 +1143,7 @@ void BrowserWindow::show_tab_state()
         s.draw_rule(rp);
         QueueGadgetRefresh(s.intuition, s.canvas);
     }
+    update_pointer();
 }
 
 // --- The tabs' picture -----------------------------------------------------------------------------------------------
@@ -1020,9 +1246,13 @@ void BrowserWindow::draw_tabs()
 {
     auto& s = *m_system;
     auto* gb = s.graphics;
-    auto* rp = reinterpret_cast<RastPort*>(s.attr(CANVAS_RastPort, s.tabs));
-    if (!rp)
+    auto* shown = reinterpret_cast<RastPort*>(s.attr(CANVAS_RastPort, s.tabs));
+    if (!shown)
         return;
+    // Drawn aside and copied in at once; in place only without the memory for that.
+    auto* rp = s.strip_picture_of(shown, s.strip_width, s.tab_height + 1);
+    if (!rp)
+        rp = shown;
     BeginDraw(gb, rp);
 
     auto part = m_window_active ? PART_TITLE : PART_TITLE_INACTIVE;
@@ -1054,15 +1284,11 @@ void BrowserWindow::draw_tabs()
         // The tab in front stands up out of the window, its top corners round; the others are parted by a line.
         if (active) {
             // Outlined in the frame's line, which it opens at its foot: the tab is one with the window below it.
-            // A soft shadow down its right side sets it off the bar.
-            fill(gb, rp, right, 3, right + 1, height, mix(bar_ground, edge, 72));
-            fill_round(gb, rp, left, 0, right, height, tab_radius + 1, edge);
-            fill(gb, rp, left, height - tab_radius, right, height, edge);
-            fill_round(gb, rp, left + 1, 1, right - 1, height + 1, tab_radius, ground);
-            fill(gb, rp, left + 1, height - tab_radius, right - 1, height + 1, ground);
+            // A soft shadow down its right side, from where its corner's curve ends.
+            fill(gb, rp, right, tab_radius + 1, right + 1, height, mix(bar_ground, edge, 72));
+            fill_smooth_round(gb, rp, left, 0, right, height + 1, tab_radius + 1, bar_ground, ground, edge);
         } else if (hovered) {
-            fill_round(gb, rp, left + 1, 1, right - 1, height, tab_radius, ground);
-            fill(gb, rp, left + 1, height - tab_radius, right - 1, height, ground);
+            fill_smooth_round(gb, rp, left + 1, 1, right - 1, height, tab_radius, bar_ground, ground);
         } else if (i + 1 < count && i + 1 != m_active && !(m_strip_hover.index == i + 1 && m_strip_hover.kind != StripTarget::Kind::None && m_strip_hover.kind != StripTarget::Kind::NewTab)) {
             fill(gb, rp, right - 1, 6, right, height - 5, mix(bar_ground, bar_ink, 80));
         }
@@ -1117,7 +1343,7 @@ void BrowserWindow::draw_tabs()
         }
         if (shows_close) {
             if (m_strip_hover.kind == StripTarget::Kind::Close && m_strip_hover.index == i)
-                fill_round(gb, rp, close_left - 2, close_top - 2, close_left + close_size + 2, close_top + close_size + 2, (close_size + 4) / 2, mix(ground, ink, 48));
+                fill_smooth_round(gb, rp, close_left - 2, close_top - 2, close_left + close_size + 2, close_top + close_size + 2, (close_size + 4) / 2, ground, mix(ground, ink, 48), {}, true);
             set_pen(gb, rp, mix(ground, ink, 200));
             auto inset = close_size / 4;
             auto x0 = close_left + inset;
@@ -1135,7 +1361,7 @@ void BrowserWindow::draw_tabs()
     auto plus_left = static_cast<int>(count) * s.tab_width;
     auto plus_width = height + 4;
     if (m_strip_hover.kind == StripTarget::Kind::NewTab)
-        fill_round(gb, rp, plus_left + 3, 2, plus_left + plus_width - 3, height - 1, tab_radius, hover_ground);
+        fill_smooth_round(gb, rp, plus_left + 3, 2, plus_left + plus_width - 3, height - 1, tab_radius, bar_ground, hover_ground, {}, true);
     auto centre_x = plus_left + plus_width / 2;
     auto centre_y = height / 2;
     auto arm = max(3, height / 4);
@@ -1144,6 +1370,8 @@ void BrowserWindow::draw_tabs()
     fill(gb, rp, centre_x - 1, centre_y - 1 - arm, centre_x + 1, centre_y + 1 + arm, bar_ink);
 
     EndDraw(gb, rp);
+    if (rp != shown)
+        BltBitMapRastPort(gb, s.strip_picture, 0, 0, shown, 0, 0, s.strip_width, s.tab_height + 1);
     QueueGadgetRefresh(s.intuition, s.tabs);
 }
 
@@ -1259,6 +1487,139 @@ void BrowserWindow::did_change_favicon(Tab& tab, RefPtr<Gfx::Bitmap> favicon)
     tab.favicon = move(favicon);
     make_icon(tab);
     draw_tabs();
+}
+
+void BrowserWindow::did_change_cursor(Tab& tab, Gfx::Cursor const& cursor)
+{
+    tab.cursor = cursor;
+    if (is_active(tab))
+        update_pointer();
+}
+
+void BrowserWindow::did_crash(Tab& tab, bool for_memory)
+{
+    tab.crashed_for_memory = for_memory;
+    tab.cursor = Gfx::StandardCursor::Arrow;
+    tab.dialog = nullptr;
+}
+
+void BrowserWindow::did_change_crash_overlay(Tab& tab, bool active)
+{
+    if (tab.shows_crash == active)
+        return;
+    tab.shows_crash = active;
+    if (is_active(tab))
+        show_tab_state();
+    draw_tabs();
+}
+
+// What the page is the system's pointer, or the one it asks for, which the system may have - busy, none - or this
+// window draws itself - a hand over a link, a beam over text. The rest are the system's arrow.
+void BrowserWindow::update_pointer()
+{
+    auto& s = *m_system;
+    enum : int {
+        Arrow,
+        Hand,
+        Text,
+        Busy,
+        Hidden,
+    };
+    int which = Arrow;
+    auto const& tab = active_tab();
+    if (m_pointer_over_page && !tab.shows_crash && tab.cursor.has<Gfx::StandardCursor>()) {
+        switch (tab.cursor.get<Gfx::StandardCursor>()) {
+        case Gfx::StandardCursor::Hand:
+            which = s.hand_pointer.object ? Hand : Arrow;
+            break;
+        case Gfx::StandardCursor::IBeam:
+            which = s.text_pointer.object ? Text : Arrow;
+            break;
+        case Gfx::StandardCursor::Wait:
+            which = Busy;
+            break;
+        case Gfx::StandardCursor::Hidden:
+            which = Hidden;
+            break;
+        default:
+            break;
+        }
+    }
+    if (which == s.pointer_shown)
+        return;
+    s.pointer_shown = which;
+    switch (which) {
+    case Hand: {
+        TagItem tags[] = { tag(WA_Pointer, s.hand_pointer.object), tag_end() };
+        SetWindowPointerA(s.intuition, s.window, tags);
+        break;
+    }
+    case Text: {
+        TagItem tags[] = { tag(WA_Pointer, s.text_pointer.object), tag_end() };
+        SetWindowPointerA(s.intuition, s.window, tags);
+        break;
+    }
+    case Busy: {
+        TagItem tags[] = { tag(WA_BusyPointer, 1), tag_end() };
+        SetWindowPointerA(s.intuition, s.window, tags);
+        break;
+    }
+    case Hidden: {
+        TagItem tags[] = { tag(WA_HidePointer, 1), tag_end() };
+        SetWindowPointerA(s.intuition, s.window, tags);
+        break;
+    }
+    default:
+        SetWindowPointerA(s.intuition, s.window, nullptr);
+        break;
+    }
+}
+
+// What a tab whose page's process was lost shows in its place, as other browsers do: what happened, and that
+// reloading brings the page back.
+void BrowserWindow::draw_crash_page()
+{
+    auto& s = *m_system;
+    auto* gb = s.graphics;
+    auto* rp = reinterpret_cast<RastPort*>(s.attr(CANVAS_RastPort, s.canvas));
+    if (!rp)
+        return;
+    auto const& tab = active_tab();
+    auto size = s.canvas_size();
+    BeginDraw(gb, rp);
+    fill(gb, rp, 0, page_top, size.width(), size.height(), s.ground);
+    s.draw_rule(rp);
+
+    ByteString title = tab.crashed_for_memory ? "This tab ran out of memory"sv : "This tab crashed"sv;
+    ByteString message = tab.crashed_for_memory ? "This page used too much memory, so it was stopped."sv : "The process showing this page stopped unexpectedly."sv;
+    auto address = tab.url.has_value() ? tab.url->serialize().to_byte_string() : ByteString {};
+    ByteString hint = "Reload to try again (Ctrl-R)."sv;
+
+    auto line_height = static_cast<int>(s.font_height) + 6;
+    auto lines = address.is_empty() ? 3 : 4;
+    auto top = page_top + max(0, (size.height() - page_top - lines * line_height) / 2 - line_height);
+    auto margin = 24;
+    auto room = max(0, size.width() - 2 * margin);
+    auto write = [&](ByteString const& text, Pen pen, bool bold) {
+        TagItem tags[] = { tag(RPTAG_Font, s.draw_info->font), tag(RPTAG_APen, pen), tag(RPTAG_DrMd, DRMD_JAM1), tag(RPTAG_TextStyle, bold ? FSF_BOLD : FS_NORMAL), tag_end() };
+        SetRPAttrs(gb, rp, tags);
+        auto width = static_cast<int>(TextLength(gb, rp, reinterpret_cast<u8 const*>(text.characters()), static_cast<u32>(text.length())));
+        auto left = margin + max(0, (room - width) / 2);
+        Move(gb, rp, left, top + static_cast<int>(s.font_baseline));
+        TextFitted(gb, rp, reinterpret_cast<u8 const*>(text.characters()), static_cast<u32>(text.length()), room);
+        top += line_height;
+    };
+    auto quiet = mix(s.ground, s.ink, 150);
+    write(title, s.ink, true);
+    top += line_height / 2;
+    write(message, quiet, false);
+    if (!address.is_empty())
+        write(address, quiet, false);
+    write(hint, quiet, false);
+    TagItem plain[] = { tag(RPTAG_TextStyle, FS_NORMAL), tag_end() };
+    SetRPAttrs(gb, rp, plain);
+    EndDraw(gb, rp);
+    QueueGadgetRefresh(s.intuition, s.canvas);
 }
 
 // --- Dialogs ---------------------------------------------------------------------------------------------------------
@@ -1396,6 +1757,8 @@ void BrowserWindow::schedule_frame_flush()
 void BrowserWindow::flush_frame()
 {
     auto& s = *m_system;
+    if (active_tab().shows_crash)
+        return;
     auto frame = active_tab().backing_stores.displayed_frame();
     if (!frame.has_value() || !frame->shared_image_buffer)
         return;
@@ -1663,7 +2026,12 @@ void BrowserWindow::handle_pointer_over(Gfx::IntPoint window_position)
         return;
     auto position = s.page_point(window_position - s.canvas_place());
     auto viewport = viewport_size();
-    if (position.x() < 0 || position.y() < 0 || position.x() >= viewport.width() || position.y() >= viewport.height())
+    auto over_page = position.x() >= 0 && position.y() >= 0 && position.x() < viewport.width() && position.y() < viewport.height();
+    if (over_page != m_pointer_over_page) {
+        m_pointer_over_page = over_page;
+        update_pointer();
+    }
+    if (!over_page)
         return;
     if (position == m_pointer)
         return;

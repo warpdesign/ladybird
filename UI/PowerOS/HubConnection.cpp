@@ -446,7 +446,10 @@ void HubConnection::view_top_level_navigation_commit(u64) { }
 
 void HubConnection::view_browser_history_traversal_complete(u64) { }
 
-void HubConnection::view_cursor_change(u64, Gfx::Cursor) { }
+void HubConnection::view_cursor_change(u64 view_id, Gfx::Cursor cursor)
+{
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_change_cursor(tab, cursor); });
+}
 
 void HubConnection::view_input_method_state_change(u64) { }
 
@@ -541,9 +544,15 @@ void HubConnection::view_page_background_color_change(u64, Gfx::Color) { }
 
 void HubConnection::view_screen_wake_lock_state_changed(u64, Web::ScreenWakeLockState) { }
 
-void HubConnection::view_web_content_crashed(u64, WebView::ViewImplementation::WebContentCrashReason) { }
+void HubConnection::view_web_content_crashed(u64 view_id, WebView::ViewImplementation::WebContentCrashReason reason)
+{
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_crash(tab, reason == WebView::ViewImplementation::WebContentCrashReason::ExceededMemoryLimit); });
+}
 
-void HubConnection::view_crash_overlay_state_change(u64, bool) { }
+void HubConnection::view_crash_overlay_state_change(u64 view_id, bool active)
+{
+    with_tab(view_id, [&](auto& window, auto& tab) { window.did_change_crash_overlay(tab, active); });
+}
 
 void HubConnection::view_crash_report_saved(u64) { }
 
