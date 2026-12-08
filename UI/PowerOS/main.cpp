@@ -79,7 +79,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto state = state_or_error.release_value();
     hub->did_initialize();
 
-    OwnPtr<Ladybird::BrowserWindow> window = TRY(Ladybird::BrowserWindow::create({ 960, 640 }));
+    // The page 1024 by 768, or as much of it as the screen has room for.
+    OwnPtr<Ladybird::BrowserWindow> window = TRY(Ladybird::BrowserWindow::create({ 1024, 768 }));
     hub->set_window(window.ptr());
 
     // What the browser was started with, or the new tab page, each in a tab.

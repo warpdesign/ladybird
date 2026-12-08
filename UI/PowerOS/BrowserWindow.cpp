@@ -712,6 +712,22 @@ ErrorOr<NonnullOwnPtr<BrowserWindow>> BrowserWindow::create(Gfx::IntSize size)
     s.close_width = s.button_height * (wide ? 20 : 15) / 11;
     s.button_width = s.button_height * (wide ? 24 : 18) / 11;
 
+    // The page as large as asked, or smaller where the screen is: the whole window on it - the screen's title, the
+    // tab bar, the toolbar and the edges besides the page - with a margin round it.
+    size_t screen_width = 0;
+    size_t screen_height = 0;
+    TagItem screen_tags[] = { tag(SA_Width, &screen_width), tag(SA_Height, &screen_height), tag_end() };
+    GetScreenAttrs(ib, s.screen, screen_tags);
+    if (screen_width > 0 && screen_height > 0) {
+        auto const margin = 32;
+        auto const around_width = edge_width * 2 + margin;
+        auto const around_height = s.bar_height + 2 * static_cast<int>(s.font_height) + 16 + edge_width + margin;
+        size = {
+            clamp(static_cast<int>(screen_width) - around_width, 320, size.width()),
+            clamp(static_cast<int>(screen_height) - around_height, 240, size.height()),
+        };
+    }
+
     // Light or dark, as the screen's own ground is.
     auto screen_ground = s.pen(BACKGROUNDPEN);
     auto luminance = (channel(screen_ground, 16) * 299 + channel(screen_ground, 8) * 587 + channel(screen_ground, 0) * 114) / 1000;
