@@ -101,7 +101,7 @@ struct BrowserWindow::System {
     IntuitionBase* intuition { nullptr };
     GraphicsBase* graphics { nullptr };
     UtilityBase* utility { nullptr };
-    Screen* screen { nullptr };
+    intuition_Screen* screen { nullptr };
     DrawInfo* draw_info { nullptr };
 
     Object* window_object { nullptr };
