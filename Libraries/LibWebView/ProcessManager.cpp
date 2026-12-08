@@ -233,6 +233,15 @@ void ProcessManager::cancel_forced_exit(u64 child_id)
 void ProcessManager::force_exit_after_timeout(u64 child_id, int timeout_ms)
 {
     verify_event_loop();
+#if defined(AK_OS_POWEROS)
+    // PowerOS has no memory protection and does not track what a process holds: one ended from outside leaves its
+    // locks taken and the memory it shares with the others freed under them, and the browser hangs. A helper that was
+    // asked to exit is left to do so in its own time - on a slow machine one still starting up takes far longer than
+    // the timeout - however long that is.
+    (void)child_id;
+    (void)timeout_ms;
+    return;
+#endif
     if (!m_processes.contains(child_id))
         return;
     if (m_forced_exit_timers.contains(child_id))
