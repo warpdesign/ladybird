@@ -56,21 +56,18 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     hub_arguments.append(ByteString::formatted("--ui-info={}", encode_hex(ui_info_buffer.data().span())));
     hub_arguments.append(ByteString::formatted("--ui-pid={}", Core::System::getpid()));
 
-    // The Hub's end of the socket is handed to it on the same number, which it is told of.
-    int socket_fds[2] {};
-    TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, socket_fds));
+    // The Hub's end of the socket is handed to it as an inherited handle, which it is told of.
+    auto sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
     Core::ProcessSpawnOptions spawn_options {
         .name = "ladybird-hub"sv,
         .executable = TRY(hub_executable_path()),
         .arguments = hub_arguments,
     };
-    spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = socket_fds[1], .fd = socket_fds[1] });
-    TRY(Core::Environment::set("SOCKET_TAKEOVER"sv, ByteString::formatted("ipc:{}", socket_fds[1]), Core::Environment::Overwrite::Yes));
+    spawn_options.inherited_handles.append({ "ipc"sv, sockets[1] });
     auto process = TRY(Core::Process::spawn(spawn_options));
-    TRY(Core::Environment::unset("SOCKET_TAKEOVER"sv));
-    TRY(Core::System::close(socket_fds[1]));
+    sockets[1].close();
 
-    auto hub = adopt_ref(*new Ladybird::HubConnection(TRY(IPC::Transport::adopt_fd(socket_fds[0]))));
+    auto hub = adopt_ref(*new Ladybird::HubConnection(TRY(IPC::Transport::adopt_socket(move(sockets[0])))));
     // The Hub can find that there is nothing for us to do, as when asked for its usage: it ends then, and how it
     // ended is how we end.
     auto state_or_error = hub->try_initialize();

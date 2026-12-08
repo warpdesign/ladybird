@@ -75,7 +75,7 @@ private:
     virtual void translator_close_session(u64 session_id) override;
     virtual void translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit) override;
     virtual void translator_open_language_download_settings() override;
-    virtual void microphone_request_authorization() override;
+    virtual void capture_request_authorization(WebView::CaptureDevice device) override;
     virtual void default_browser_make_default() override;
     virtual void gamepad_start(bool ignore_system_gamepads) override;
     virtual void gamepad_set_polling(bool polling) override;
@@ -209,6 +209,9 @@ private:
     virtual void view_screen_wake_lock_state_changed(u64 view_id, Web::ScreenWakeLockState state) override;
     virtual void view_web_content_crashed(u64 view_id, WebView::ViewImplementation::WebContentCrashReason reason) override;
     virtual void view_crash_overlay_state_change(u64 view_id, bool active) override;
+    virtual void view_pointer_lock_change(u64 view_id, bool locked, String host) override;
+    virtual void view_request_paste_confirmation(u64 view_id, u64 answer_id) override;
+    virtual void view_cancel_paste_confirmation(u64 view_id) override;
     virtual void view_crash_report_saved(u64 view_id) override;
     virtual void view_performance_stats(u64 view_id, WebView::TabPerformanceStats stats) override;
     virtual void view_compositor_layers_change(u64 view_id, Compositing::CompositorLayersDescription layers) override;};

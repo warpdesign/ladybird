@@ -1031,7 +1031,7 @@ Tab& BrowserWindow::open_tab(URL::URL const& url, bool activate)
         .device_pixel_ratio = 1.0,
         .maximum_frames_per_second = 60,
         .display_id = {},
-        .screen_shows_high_dynamic_range = false,
+        .high_dynamic_range_headroom = {},
         .system_theme = m_system_theme,
         .screen_rects = WebView::ViewImplementation::ScreenRects { .rects = { { 0, 0, size.width(), size.height() } }, .available_rects = { { 0, 0, size.width(), size.height() } }, .main_screen_index = 0 },
         .owner_view_id = {},

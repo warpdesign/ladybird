@@ -122,7 +122,11 @@ void HubConnection::translator_translate(u64, u64, Web::TranslationUnit) { }
 
 void HubConnection::translator_open_language_download_settings() { }
 
-void HubConnection::microphone_request_authorization() { }
+// There is no camera nor microphone to capture from: a page that asks is refused.
+void HubConnection::capture_request_authorization(WebView::CaptureDevice device)
+{
+    async_capture_authorization_changed(device, WebView::CaptureAuthorization::Denied);
+}
 
 void HubConnection::default_browser_make_default() { }
 
@@ -553,6 +557,16 @@ void HubConnection::view_crash_overlay_state_change(u64 view_id, bool active)
 {
     with_tab(view_id, [&](auto& window, auto& tab) { window.did_change_crash_overlay(tab, active); });
 }
+
+void HubConnection::view_pointer_lock_change(u64, bool, String) { }
+
+// No paste is confirmed without a way to ask: the page's read of the clipboard is refused.
+void HubConnection::view_request_paste_confirmation(u64 view_id, u64 answer_id)
+{
+    async_view_answer(view_id, answer_id, false);
+}
+
+void HubConnection::view_cancel_paste_confirmation(u64) { }
 
 void HubConnection::view_crash_report_saved(u64) { }
 
