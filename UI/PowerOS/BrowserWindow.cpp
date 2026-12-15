@@ -5,6 +5,7 @@
  */
 
 #include <AK/LexicalPath.h>
+#include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
@@ -98,7 +99,10 @@ struct BrowserWindow::System {
     Library* string_library { nullptr };
     Library* canvas_library { nullptr };
     Library* utility_library { nullptr };
+    // Not needed: without it, or on a screen whose windows are not composed, the page is copied into the canvas.
+    Library* layers_library { nullptr };
     IntuitionBase* intuition { nullptr };
+    LayersBase* layers { nullptr };
     GraphicsBase* graphics { nullptr };
     UtilityBase* utility { nullptr };
     intuition_Screen* screen { nullptr };
@@ -254,7 +258,7 @@ struct BrowserWindow::System {
             FreeScreenDrawInfo(intuition, screen, draw_info);
         if (screen)
             UnlockPubScreen(intuition, nullptr, screen);
-        for (auto* library : { utility_library, canvas_library, string_library, graphics_library, intuition_library }) {
+        for (auto* library : { layers_library, utility_library, canvas_library, string_library, graphics_library, intuition_library }) {
             if (library)
                 CloseLibrary(SysBase, library);
         }
@@ -680,6 +684,8 @@ ErrorOr<NonnullOwnPtr<BrowserWindow>> BrowserWindow::create(Gfx::IntSize size)
     s.intuition = reinterpret_cast<IntuitionBase*>(s.intuition_library);
     s.graphics = reinterpret_cast<GraphicsBase*>(s.graphics_library);
     s.utility = reinterpret_cast<UtilityBase*>(s.utility_library);
+    s.layers_library = OpenLibrary(SysBase, LAYERSNAME, 0);
+    s.layers = reinterpret_cast<LayersBase*>(s.layers_library);
     auto* ib = s.intuition;
     auto* gb = s.graphics;
 
@@ -928,9 +934,26 @@ ErrorOr<NonnullOwnPtr<BrowserWindow>> BrowserWindow::create(Gfx::IntSize size)
     return adopt_own(*new BrowserWindow(move(system), move(system_theme)));
 }
 
+// The page as the window shows it from the front backing store (flush_frame).
+struct BrowserWindow::PagePicture {
+    AK_ALLOC_WITH_KMALLOC;
+
+    // What layers.library is given: the one shown, and the next.
+    rtg_Surface surfaces[2] {};
+    int shown { -1 };
+    // Where in the window's layer.
+    graphics_Rect area {};
+    // Whose front backing store it is.
+    Tab const* tab { nullptr };
+    Optional<i32> bitmap_id;
+    // Refused once - a screen not composed, a display in other pixels: the canvas from then on.
+    bool refused { false };
+};
+
 BrowserWindow::BrowserWindow(NonnullOwnPtr<System> system, Core::AnonymousBuffer system_theme)
     : m_system(move(system))
     , m_system_theme(move(system_theme))
+    , m_page_picture(make<PagePicture>())
 {
     m_poll_timer = Core::Timer::create_repeating(poll_interval, [this] { poll_window(); });
     m_poll_timer->start();
@@ -940,6 +963,9 @@ BrowserWindow::~BrowserWindow()
 {
     if (m_poll_timer)
         m_poll_timer->stop();
+    // The backing stores go with the tabs, before the window: it shows none of them any longer.
+    stop_page_picture(false);
+    release_after_flush();
     // The dialogs' windows go before the window they belong with.
     for (auto& tab : m_tabs)
         tab->dialog = nullptr;
@@ -1085,6 +1111,10 @@ void BrowserWindow::close_tab(Tab& tab)
     // Its dialog goes with it, unanswered: the page it would answer is gone.
     tab.dialog = nullptr;
     hub().async_destroy_view(tab.view_id);
+    if (m_page_picture->tab == &tab) {
+        stop_page_picture();
+        release_after_flush();
+    }
     m_tabs.remove(index);
     if (m_tabs.is_empty()) {
         quit();
@@ -1148,7 +1178,13 @@ void BrowserWindow::show_tab_state()
     s.screen_title[title_length] = 0;
     SetWindowTitles(s.intuition, s.window, TITLE_UNCHANGED, s.screen_title);
 
-    // What the page's lost process left, its last frame, or nothing until it has one.
+    // What the page's lost process left, its last frame, or nothing until it has one - in the canvas, where the
+    // window shows it from rather than from a backing store; a frame all of it.
+    m_damage_everywhere = true;
+    if (tab.shows_crash || !tab.backing_stores.displayed_frame().has_value()) {
+        stop_page_picture(false);
+        release_after_flush();
+    }
     if (tab.shows_crash) {
         draw_crash_page();
     } else if (tab.backing_stores.displayed_frame().has_value()) {
@@ -1727,6 +1763,7 @@ void BrowserWindow::release_backing_store(u64 page_id, i32 bitmap_id)
 
 void BrowserWindow::did_install_backing_stores(Tab& tab, u64 page_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
 {
+    will_change_backing_stores(tab);
     // Backing stores that can't be imported are refused, and the front one goes straight back.
     auto front_bitmap_id = bitmap_ids.first();
     if (auto result = tab.backing_stores.install(move(bitmap_ids), move(backing_stores)); result.is_error()) {
@@ -1743,20 +1780,41 @@ void BrowserWindow::did_add_backing_stores(Tab& tab, Vector<i32> bitmap_ids, Vec
 
 void BrowserWindow::did_retire_backing_stores(Tab& tab, ReadonlySpan<i32> bitmap_ids)
 {
+    will_change_backing_stores(tab);
     tab.backing_stores.retire(bitmap_ids);
+}
+
+void BrowserWindow::will_change_backing_stores(Tab& tab)
+{
+    if (m_page_picture->tab != &tab)
+        return;
+    stop_page_picture();
+    release_after_flush();
+    if (is_active(tab))
+        schedule_frame_flush();
 }
 
 void BrowserWindow::did_present_backing_store(Tab& tab, u64 page_id, i32 bitmap_id, Gfx::IntSize size, double device_pixel_ratio)
 {
-    // The new front store is shown once the Hub says it is accepted; the one it replaced is read no more.
+    // The new front store is shown once the Hub says it is accepted; the one it replaced is read no more - but where
+    // the window shows it as it is, only once the new one has taken its place.
     auto result = tab.backing_stores.present(bitmap_id, size, device_pixel_ratio);
+    auto const& picture = *m_page_picture;
+    if (result.did_swap && picture.tab == &tab && picture.bitmap_id == result.bitmap_id_to_release) {
+        m_release_pages.append(page_id);
+        m_release_bitmaps.append(result.bitmap_id_to_release);
+        schedule_frame_flush();
+        return;
+    }
     release_backing_store(page_id, result.bitmap_id_to_release);
 }
 
-void BrowserWindow::did_accept_backing_store(Tab& tab, i32, Gfx::IntRect)
+void BrowserWindow::did_accept_backing_store(Tab& tab, i32, Gfx::IntRect damage_rect)
 {
-    if (is_active(tab))
-        schedule_frame_flush();
+    if (!is_active(tab))
+        return;
+    m_damage = m_damage.is_empty() ? damage_rect : m_damage.united(damage_rect);
+    schedule_frame_flush();
 }
 
 void BrowserWindow::schedule_frame_flush()
@@ -1770,8 +1828,21 @@ void BrowserWindow::schedule_frame_flush()
     });
 }
 
+void BrowserWindow::release_after_flush()
+{
+    for (size_t i = 0; i < m_release_bitmaps.size(); ++i)
+        release_backing_store(m_release_pages[i], m_release_bitmaps[i]);
+    m_release_pages.clear();
+    m_release_bitmaps.clear();
+}
+
+// The page put in the window: of the frame in the front backing store, what changed since the last one was put
+// there. On a screen whose windows are composed it is shown from the backing store as it is - layers.library copies
+// it on to the display, what changed, and all of it whenever the window is shown again - rather than copied into the
+// canvas, which intuition copies into the window, which layers.library copies on to the display.
 void BrowserWindow::flush_frame()
 {
+    ScopeGuard released = [this] { release_after_flush(); };
     auto& s = *m_system;
     if (active_tab().shows_crash)
         return;
@@ -1800,13 +1871,102 @@ void BrowserWindow::flush_frame()
     // A frame painted for the size before a resize is put down as far as it goes.
     auto size = frame->size.is_empty() ? bitmap->size() : frame->size;
     auto page = s.page_size();
-    graphics_Rect area { 0, page_top, min(min(size.width(), bitmap->width()), page.width()), page_top + min(min(size.height(), bitmap->height()), page.height()) };
-    auto* rp = reinterpret_cast<RastPort*>(s.attr(CANVAS_RastPort, s.canvas));
-    if (!rp || area.max_x <= 0 || area.max_y <= page_top)
+    Gfx::IntSize shown { min(min(size.width(), bitmap->width()), page.width()), min(min(size.height(), bitmap->height()), page.height()) };
+    if (shown.is_empty())
         return;
-    WritePixelArray(s.graphics, rp, bitmap->scanline_u8(0), static_cast<u32>(bitmap->pitch()), format, 0, 0, &area);
+    Gfx::IntRect whole { {}, shown };
+    auto damage = m_damage_everywhere ? whole : m_damage.intersected(whole);
+    m_damage = {};
+    m_damage_everywhere = false;
+
+    auto& picture = *m_page_picture;
+    if (show_page_picture(*bitmap, format, shown, damage)) {
+        picture.tab = &active_tab();
+        picture.bitmap_id = frame->bitmap_id;
+        return;
+    }
+    // The canvas has the page from here: all of it, the first time.
+    if (picture.shown >= 0)
+        stop_page_picture();
+    if (m_damage_everywhere) {
+        damage = whole;
+        m_damage_everywhere = false;
+    }
+
+    auto* rp = reinterpret_cast<RastPort*>(s.attr(CANVAS_RastPort, s.canvas));
+    if (!rp || damage.is_empty())
+        return;
+    graphics_Rect area { damage.left(), page_top + damage.top(), damage.right(), page_top + damage.bottom() };
+    WritePixelArray(s.graphics, rp, bitmap->scanline_u8(0), static_cast<u32>(bitmap->pitch()), format, damage.left(), damage.top(), &area);
     s.draw_rule(rp);
     QueueGadgetRefresh(s.intuition, s.canvas);
+}
+
+// The front backing store shown in the window as it is, of which `damage` changed since the frame before: true when
+// it is. False where it cannot be - no layers.library, a window not composed, a display in other pixels - which is
+// found once, and the canvas has the page from then on.
+bool BrowserWindow::show_page_picture(Gfx::Bitmap const& bitmap, u32 format, Gfx::IntSize shown, Gfx::IntRect damage)
+{
+    auto& s = *m_system;
+    auto& picture = *m_page_picture;
+    if (picture.refused || !s.layers)
+        return false;
+    auto* layer = reinterpret_cast<layers_Layer*>(s.window_attr(WA_Layer));
+    if (!layer)
+        return false;
+    auto place = s.canvas_place();
+    graphics_Rect area { place.x(), place.y() + page_top, place.x() + shown.width(), place.y() + page_top + shown.height() };
+
+    auto next = picture.shown == 0 ? 1 : 0;
+    auto& surface = picture.surfaces[next];
+    surface = {};
+    surface.pixels = const_cast<u8*>(bitmap.scanline_u8(0));
+    surface.width = static_cast<u32>(bitmap.width());
+    surface.height = static_cast<u32>(bitmap.height());
+    surface.pitch = static_cast<u32>(bitmap.pitch());
+    surface.size_bytes = bitmap.size_in_bytes();
+    surface.format = format;
+
+    // The same place: only what changed copied (layers 0.22).
+    bool same_place = picture.shown >= 0 && area.min_x == picture.area.min_x && area.min_y == picture.area.min_y && area.max_x == picture.area.max_x && area.max_y == picture.area.max_y;
+    if (same_place && s.layers_library->revision >= 22) {
+        graphics_Rect changed { area.min_x + damage.left(), area.min_y + damage.top(), area.min_x + damage.right(), area.min_y + damage.bottom() };
+        if (ChangeLayerPicture(s.layers, layer, &surface, damage.is_empty() ? nullptr : &changed)) {
+            picture.shown = next;
+            return true;
+        }
+    }
+    if (ShowLayerPicture(s.layers, layer, &surface, &area)) {
+        picture.shown = next;
+        picture.area = area;
+        return true;
+    }
+    dbgln("BrowserWindow: the page is copied into the window, which does not show it as it is (not composed, or another pixel format)");
+    picture.refused = true;
+    m_damage_everywhere = true;
+    return false;
+}
+
+// The window shows the page from the canvas again: what it showed put in the canvas first, when `keep_in_canvas`,
+// then left in the window's layer.
+void BrowserWindow::stop_page_picture(bool keep_in_canvas)
+{
+    auto& s = *m_system;
+    auto& picture = *m_page_picture;
+    if (picture.shown < 0)
+        return;
+    auto const& surface = picture.surfaces[picture.shown];
+    auto* rp = reinterpret_cast<RastPort*>(s.attr(CANVAS_RastPort, s.canvas));
+    if (keep_in_canvas && rp) {
+        graphics_Rect area { 0, page_top, picture.area.max_x - picture.area.min_x, page_top + picture.area.max_y - picture.area.min_y };
+        WritePixelArray(s.graphics, rp, surface.pixels, surface.pitch, surface.format, 0, 0, &area);
+    }
+    if (auto* layer = reinterpret_cast<layers_Layer*>(s.window_attr(WA_Layer)))
+        ShowLayerPicture(s.layers, layer, nullptr, nullptr);
+    picture.shown = -1;
+    picture.tab = nullptr;
+    picture.bitmap_id = {};
+    m_damage_everywhere = true;
 }
 
 // --- Input -----------------------------------------------------------------------------------------------------------
@@ -2070,7 +2230,8 @@ void BrowserWindow::handle_resize()
         }
     }
     layout_tabs();
-    // The last frame, until one of the new size comes.
+    // The last frame, until one of the new size comes: all of it, in a page of another size.
+    m_damage_everywhere = true;
     flush_frame();
 }
 

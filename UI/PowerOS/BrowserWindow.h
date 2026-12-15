@@ -119,6 +119,9 @@ public:
     void did_retire_backing_stores(Tab&, ReadonlySpan<i32> bitmap_ids);
     void did_present_backing_store(Tab&, u64 page_id, i32 bitmap_id, Gfx::IntSize, double device_pixel_ratio);
     void did_accept_backing_store(Tab&, i32 bitmap_id, Gfx::IntRect damage_rect);
+    // Before a tab's backing stores change other than by a presentation - kept as a backup, cleared, retired: the
+    // window no longer shows one of them as its page.
+    void will_change_backing_stores(Tab&);
 
     void did_change_title(Tab&, Utf16String const&);
     void did_change_url(Tab&, URL::URL const&);
@@ -173,6 +176,9 @@ private:
     void release_backing_store(u64 page_id, i32 bitmap_id);
     void schedule_frame_flush();
     void flush_frame();
+    bool show_page_picture(Gfx::Bitmap const&, u32 format, Gfx::IntSize, Gfx::IntRect damage);
+    void stop_page_picture(bool keep_in_canvas = true);
+    void release_after_flush();
 
     void poll_window();
     void poll_dialogs();
@@ -199,6 +205,19 @@ private:
     u64 m_next_input_id { 1 };
     RefPtr<Core::Timer> m_poll_timer;
     bool m_frame_flush_scheduled { false };
+
+    // What of the page has changed since it was last put in the window: the frames' damage, in the page's pixels,
+    // or all of it.
+    Gfx::IntRect m_damage;
+    bool m_damage_everywhere { true };
+    // The page shown from the front backing store itself, on a screen whose windows are composed
+    // (ShowLayerPicture): two descriptions that take turns, the one shown and the next, since layers.library reads
+    // the one shown whenever it shows the window. Where it is not, the frame is copied into the canvas.
+    struct PagePicture;
+    OwnPtr<PagePicture> m_page_picture;
+    // The backing stores the Compositor gets back once the window no longer shows them.
+    Vector<u64> m_release_pages;
+    Vector<i32> m_release_bitmaps;
     bool m_window_active { true };
 
     // The tabs' picture: what the pointer is over, what was pressed, and the step the loading tabs' spinners are at.

@@ -375,17 +375,17 @@ void HubConnection::view_accept_presented_backing_store(u64 view_id, i32 bitmap_
 
 void HubConnection::view_keep_front_backing_store_as_backup(u64 view_id)
 {
-    with_tab(view_id, [&](auto&, auto& tab) { tab.backing_stores.keep_front_as_backup(); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.will_change_backing_stores(tab); tab.backing_stores.keep_front_as_backup(); });
 }
 
 void HubConnection::view_clear_backup_backing_store(u64 view_id)
 {
-    with_tab(view_id, [&](auto&, auto& tab) { tab.backing_stores.clear_backup(); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.will_change_backing_stores(tab); tab.backing_stores.clear_backup(); });
 }
 
 void HubConnection::view_clear_backing_stores(u64 view_id)
 {
-    with_tab(view_id, [&](auto&, auto& tab) { tab.backing_stores.clear(); });
+    with_tab(view_id, [&](auto& window, auto& tab) { window.will_change_backing_stores(tab); tab.backing_stores.clear(); });
 }
 
 void HubConnection::view_set_remote_layer(u64, Compositing::RemoteLayerHostHandle) { }
