@@ -247,7 +247,7 @@ void HubConnection::app_display_error_dialog(String) { }
 
 void HubConnection::app_display_openssl_mismatch(String, String) { }
 
-void HubConnection::app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String>, WebView::InstallMethod, WebView::UpdateCheckTrigger) { }
+void HubConnection::app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String>, Optional<URL::URL>, WebView::InstallMethod, WebView::UpdateCheckTrigger) { }
 
 void HubConnection::app_display_download_confirmation_dialog(String, ByteString) { }
 
@@ -284,7 +284,7 @@ void HubConnection::view_visited_page(u64, URL::URL, Optional<String>, WebView::
 
 void HubConnection::view_visited_page_title_change(u64, URL::URL, String) { }
 
-void HubConnection::view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon)
+void HubConnection::view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon, Optional<URL::URL>, Vector<URL::URL>)
 {
     RefPtr<Gfx::Bitmap> bitmap;
     if (favicon.has_value() && favicon->is_valid())
@@ -535,10 +535,12 @@ void HubConnection::view_request_file_picker(u64 view_id, Web::HTML::FileFilter,
 
 void HubConnection::view_show_validation_message(u64, Gfx::IntPoint, Utf16String) { }
 
-void HubConnection::view_request_select_dropdown(u64 view_id, Gfx::IntPoint, i32, Vector<Web::HTML::SelectItem>)
+void HubConnection::view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntPoint, i32, Vector<Web::HTML::SelectItem>)
 {
-    async_view_select_dropdown_closed(view_id, {});
+    async_view_select_dropdown_closed(view_id, request_id, {});
 }
+
+void HubConnection::view_close_select_dropdown(u64) { }
 
 void HubConnection::view_picture_in_picture_control_activated(u64, Compositing::PictureInPictureControl) { }
 
