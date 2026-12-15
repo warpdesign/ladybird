@@ -39,6 +39,8 @@ RefPtr<Gfx::PaintingSurface> OpenGLContext::presented_surface() { VERIFY_NOT_REA
 RefPtr<PresentableSurface> OpenGLContext::presented_presentable_surface() { VERIFY_NOT_REACHED(); }
 u32 OpenGLContext::default_framebuffer() const { VERIFY_NOT_REACHED(); }
 u32 OpenGLContext::default_renderbuffer() const { VERIFY_NOT_REACHED(); }
+u32 OpenGLContext::resolve_framebuffer() const { VERIFY_NOT_REACHED(); }
+void OpenGLContext::resolve_drawing_buffer() { VERIFY_NOT_REACHED(); }
 bool OpenGLContext::supports_pixel_buffer_objects() const { VERIFY_NOT_REACHED(); }
 bool OpenGLContext::supports_pack_subimage_parameters() const { VERIFY_NOT_REACHED(); }
 bool OpenGLContext::can_copy_images_into_textures() { VERIFY_NOT_REACHED(); }
