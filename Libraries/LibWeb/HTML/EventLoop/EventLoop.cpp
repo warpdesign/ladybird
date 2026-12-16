@@ -107,6 +107,27 @@ String EventLoop::take_rendering_trace()
     return builder.to_string_without_validation();
 }
 
+// What a page's process spends on its frames, with LADYBIRD_FRAME_STATS (Core::FrameStats): its rendering updates, from
+// the first step to the last or to where their style update flew; of them the paints, the display lists recorded for the
+// compositor; the steps up to style and layout (script, scroll, animations); the rests of the updates that flew, run as
+// the next one begins or once their style and layout landed, waiting for it; style and layout on the event loop, or the
+// wait for what flew of it; the steps after them, the paints among them; the updates whose style flew; the turns of the
+// event loop, each with one task, the rendering updates among them; and the input events handled.
+enum FrameStage : size_t {
+    RenderingUpdates,
+    Paints,
+    StepsBeforeStyle,
+    RestsOfFlights,
+    StyleAndLayout,
+    StepsAfterLayout,
+    Flights,
+    Turns,
+    InputEvents,
+};
+static StringView const s_frame_stage_names[] = { "rendering updates"sv, "paints"sv, "steps before style"sv, "rests of flights"sv,
+    "style and layout"sv, "steps after layout"sv, "flights"sv, "turns"sv, "input events"sv };
+static Core::FrameStats<9> s_frame_stats { "page"sv, s_frame_stage_names };
+
 void EventLoop::note_rendering_trace_event(StringView event)
 {
     if (!m_rendering_trace.has_value())
@@ -293,6 +314,11 @@ void EventLoop::process()
 // Answers whether the event loop has a runnable task after this turn.
 bool EventLoop::run_one_turn_of_the_processing_model()
 {
+    auto turn_began = s_frame_stats.begin();
+    ScopeGuard timed_turn = [&] {
+        if (turn_began)
+            s_frame_stats.end(Turns, turn_began);
+    };
     if (Core::StatsLog::the())
         begin_rendering_pending_task();
     ScopeGuard pending_task = [] {
@@ -557,6 +583,11 @@ static InputRoutingDecision input_routing_decision_for_finished_input_event(Even
 
 void EventLoop::process_input_events() const
 {
+    auto input_began = s_frame_stats.begin();
+    ScopeGuard timed_input = [&] {
+        if (input_began)
+            s_frame_stats.end(InputEvents, input_began);
+    };
     auto process_input_events_queue = [&](Page& page) {
         auto& page_client = page.client();
         auto& input_events_queue = page_client.input_event_queue();
@@ -789,16 +820,6 @@ struct EventLoop::RenderingUpdateInFlight {
     // Whether a task, or a step of the next rendering update that runs script, ran beside the update.
     bool script_ran_beside { false };
 };
-
-// What a page's process spends on its frames, with LADYBIRD_FRAME_STATS (Core::FrameStats): its rendering updates, from
-// the first step to the last - script, style, layout and painting - and of them the paints, the display lists recorded
-// for the compositor.
-enum FrameStage : size_t {
-    RenderingUpdates,
-    Paints,
-};
-static StringView const s_frame_stage_names[] = { "rendering updates"sv, "paints"sv };
-static Core::FrameStats<2> s_frame_stats { "page"sv, s_frame_stage_names };
 
 // The end of a rendering update, once its last step has run.
 void EventLoop::finish_rendering_update(double update_start_time)
@@ -1203,8 +1224,16 @@ void EventLoop::update_the_rendering()
 
     // AD-HOC: The rest of the last rendering update runs before anything of this one's style and layout, and after
     //         the steps of this one that ran script.
+    if (s_frame_stats.on())
+        s_frame_stats.add(StepsBeforeStyle, static_cast<i64>((HighResolutionTime::unsafe_shared_current_time() - update_start_time) * 1'000'000));
     note_script_ran_beside_rendering_update_in_flight();
-    finish_ended_rendering_update_in_flight();
+    {
+        auto rest_began = s_frame_stats.begin();
+        bool had_flight = m_rendering_update_in_flight;
+        finish_ended_rendering_update_in_flight();
+        if (had_flight && rest_began)
+            s_frame_stats.end(RestsOfFlights, rest_began);
+    }
 
     // AD-HOC: A doc the update took the lanes of in, which was not renderable or which script left unrenderable since,
     //         seals no plan: its lanes present nothing more, and hold none of its tasks. The plan the last rendering
@@ -1243,12 +1272,16 @@ void EventLoop::update_the_rendering()
                     m_rendering_update_in_flight = make<RenderingUpdateInFlight>(move(docs), frame_timestamp, m_rendering_update_serial, exchange(m_holds_next_frame_for_testing, false), held_tasks, style_taken_in == StyleTakenIn::Yes, held_tasks);
                     // The next rendering opportunity is asked for now, so that the next update can begin as soon as
                     // this one has run, or has ended.
+                    s_frame_stats.count(Flights);
                     finish_rendering_update(update_start_time);
                     return;
                 }
             }
         }
+        auto style_began = s_frame_stats.begin();
         update_style_and_layout_for_rendering(document, m_rendering_update_serial);
+        if (style_began)
+            s_frame_stats.end(StyleAndLayout, style_began);
     }
 
     update_the_rendering_after_style_and_layout(docs, frame_timestamp, m_rendering_update_serial);
@@ -1426,6 +1459,11 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
 // Steps 17 to 23 of updating the rendering, once step 16 has laid out every doc of docs.
 void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM::Document>> const& docs, double frame_timestamp, u64 update_serial, TakenLayout taken_layout, RenderingUpdateInFlight const* update_in_flight)
 {
+    auto steps_began = s_frame_stats.begin();
+    ScopeGuard timed_steps = [&] {
+        if (steps_began)
+            s_frame_stats.end(StepsAfterLayout, steps_began);
+    };
     auto relative_frame_timestamp_for = [&](DOM::Document const& document) {
         return max(0.0, HighResolutionTime::relative_high_resolution_time(frame_timestamp, relevant_settings_object(document)));
     };
@@ -1628,7 +1666,10 @@ void EventLoop::resume_rendering_update_in_flight()
     {
         TemporaryChange running { m_running_rendering_task, true };
         // The style and layout of the doc whose transaction flew take it in, waiting for it to land.
+        auto style_began = s_frame_stats.begin();
         update_style_and_layout_for_rendering(update->document(), update->serial);
+        if (style_began)
+            s_frame_stats.end(StyleAndLayout, style_began);
         update_the_rendering_after_style_and_layout(update->docs, update->frame_timestamp, update->serial, TakenLayout::UpToDate, update.ptr());
     }
     // What the steps asked for, an animation frame of a promise they resolved for one, asks for the next rendering
