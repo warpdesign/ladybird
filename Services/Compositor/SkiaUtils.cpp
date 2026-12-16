@@ -43,6 +43,36 @@
 
 namespace Gfx {
 
+// The input read mirrored at `edge`, for a blur of `radius_x` by `radius_y`. Skia's mirroring crop tiles its input
+// through a shader that works out every pixel's place; on a processor without a GPU (PowerOS) that is several times the
+// cost of the blur itself, a frosted header's backdrop above all. The blur reads no further than three times its
+// radius past the edge, so where the edge is at least that large each way the mirror is the input itself and its eight
+// reflections in the edge's sides and corners, merged: the same pixels, as copies.
+static sk_sp<SkImageFilter> mirrored_at(SkRect edge, sk_sp<SkImageFilter> input, [[maybe_unused]] float radius_x, [[maybe_unused]] float radius_y)
+{
+#ifdef AK_OS_POWEROS
+    if (edge.width() >= 3 * radius_x && edge.height() >= 3 * radius_y) {
+        auto inside = SkImageFilters::Crop(edge, SkTileMode::kDecal, move(input));
+        sk_sp<SkImageFilter> parts[9];
+        size_t count = 0;
+        for (int across = -1; across <= 1; ++across) {
+            for (int down = -1; down <= 1; ++down) {
+                if (across == 0 && down == 0) {
+                    parts[count++] = inside;
+                    continue;
+                }
+                auto reflection = SkMatrix::Translate(across < 0 ? 2 * edge.left() : across > 0 ? 2 * edge.right() : 0,
+                    down < 0 ? 2 * edge.top() : down > 0 ? 2 * edge.bottom() : 0);
+                reflection.preScale(across == 0 ? 1 : -1, down == 0 ? 1 : -1);
+                parts[count++] = SkImageFilters::MatrixTransform(reflection, SkSamplingOptions {}, inside);
+            }
+        }
+        return SkImageFilters::Merge(parts, static_cast<int>(count));
+    }
+#endif
+    return SkImageFilters::Crop(edge, SkTileMode::kMirror, move(input));
+}
+
 static_assert(to_underlying(PathVerb::Move) == to_underlying(SkPathVerb::kMove));
 static_assert(to_underlying(PathVerb::Line) == to_underlying(SkPathVerb::kLine));
 static_assert(to_underlying(PathVerb::Quad) == to_underlying(SkPathVerb::kQuad));
@@ -259,7 +289,7 @@ sk_sp<SkImageFilter> SkiaFilterReader::filter()
         auto mirrors_at_backdrop_edge = value<bool>();
         auto input = optional_filter();
         if (mirrors_at_backdrop_edge && m_blur_edge.has_value())
-            input = SkImageFilters::Crop(to_skia_rect(*m_blur_edge), SkTileMode::kMirror, move(input));
+            input = mirrored_at(to_skia_rect(*m_blur_edge), move(input), radius_x, radius_y);
         return SkImageFilters::Blur(radius_x, radius_y, input);
     }
     case FilterOperationType::ColorFilter: {
