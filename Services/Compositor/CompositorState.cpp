@@ -6,6 +6,7 @@
 
 #include <AK/Math.h>
 #include <AK/Random.h>
+#include <AK/ScopeGuard.h>
 #include <AK/StdLibExtras.h>
 #include <AK/TemporaryChange.h>
 #include <AK/kmalloc.h>
@@ -25,6 +26,7 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Platform/ThreadQoS.h>
+#include <LibCore/PowerOSFrameStats.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
@@ -1092,12 +1094,28 @@ CompositorState::PresentedContext& CompositorState::presented_context(Web::Compo
     return *context;
 }
 
+// What the compositor spends putting a page's frame together, with LADYBIRD_FRAME_STATS (Core::FrameStats): the frames
+// presented, the display lists painted (Skia drawing tiles and layers) and the surfaces drawn on others (the tiles put
+// together into the backing store).
+enum FrameStage : size_t {
+    FramesPresented,
+    DisplayListsPainted,
+    SurfacesDrawn,
+    SurfacesMade,
+    SurfacesRefused,
+};
+static StringView const s_frame_stage_names[] = { "frames"sv, "display lists painted"sv, "surfaces drawn"sv, "surfaces made"sv, "surfaces refused"sv };
+static Core::FrameStats<5> s_frame_stats { "compositor"sv, s_frame_stage_names };
+static i64 s_painting_began { 0 };
+
 Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::CompositorContextId context_id, Gfx::PaintingSurface& surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom)
 {
     auto& context = presented_context(context_id);
     auto& raster_targets = context.raster_targets;
     if (m_painting_depth == m_display_list_players.size())
         m_display_list_players.append(make<DisplayListPlayerSkia>(m_skia_backend_context));
+    if (m_painting_depth == 0)
+        s_painting_began = s_frame_stats.begin();
     auto& player = *m_display_list_players[m_painting_depth++];
     switch (resources) {
     case RustFFI::PaintingResources::Page:
@@ -1112,6 +1130,8 @@ void CompositorState::end_painting()
 {
     VERIFY(m_painting_depth > 0);
     m_display_list_players[--m_painting_depth]->end_painting();
+    if (m_painting_depth == 0 && s_frame_stats.on())
+        s_frame_stats.end(DisplayListsPainted, s_painting_began);
 }
 
 namespace {
@@ -1548,6 +1568,7 @@ void CompositorState::release_store_later(Web::CompositorContextId context_id, i
 
 static void log_presented_frame(u64 page_id, Gfx::IntRect damage)
 {
+    s_frame_stats.count(FramesPresented);
     auto* log = Core::StatsLog::the();
     if (!log)
         return;
@@ -1722,6 +1743,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             if (inherits_lcd_text && like && canvas_of(like).getBaseProps().pixelGeometry() != kUnknown_SkPixelGeometry)
                 text_antialiasing = Gfx::PaintingSurface::TextAntialiasing::LCD;
             auto surface = Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context, {}, text_antialiasing, static_cast<Gfx::PixelRange>(pixel_range));
+            s_frame_stats.count(surface.is_error() ? SurfacesRefused : SurfacesMade);
             if (surface.is_error())
                 return nullptr;
             return &surface.release_value().leak_ref();
@@ -1733,6 +1755,8 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .surface_clip_rect = [](Gfx::PaintingSurface const* surface, Gfx::IntRect rect) { canvas_of(surface).clipIRect(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height())); },
         .surface_clear = [](Gfx::PaintingSurface const* surface, Gfx::Color color) { canvas_of(surface).clear(Gfx::to_skia_color(color)); },
         .surface_draw_surface = [](Gfx::PaintingSurface const* target, Gfx::PaintingSurface const* source, Gfx::IntRect source_rect, Gfx::IntRect target_rect, RustFFI::SurfaceBlend blend, RustFFI::SurfaceSampling sampling) {
+            auto began = s_frame_stats.begin();
+            ScopeGuard counted = [&] { if (s_frame_stats.on()) s_frame_stats.end(SurfacesDrawn, began); };
             auto image = source->sk_image_snapshot<sk_sp<SkImage>>();
             if (!image)
                 return false;

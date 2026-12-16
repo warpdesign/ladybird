@@ -10,6 +10,7 @@
 #include <AK/JsonObject.h>
 #include <AK/TemporaryChange.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/PowerOSFrameStats.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapAccess.h>
@@ -789,10 +790,22 @@ struct EventLoop::RenderingUpdateInFlight {
     bool script_ran_beside { false };
 };
 
+// What a page's process spends on its frames, with LADYBIRD_FRAME_STATS (Core::FrameStats): its rendering updates, from
+// the first step to the last - script, style, layout and painting - and of them the paints, the display lists recorded
+// for the compositor.
+enum FrameStage : size_t {
+    RenderingUpdates,
+    Paints,
+};
+static StringView const s_frame_stage_names[] = { "rendering updates"sv, "paints"sv };
+static Core::FrameStats<2> s_frame_stats { "page"sv, s_frame_stage_names };
+
 // The end of a rendering update, once its last step has run.
 void EventLoop::finish_rendering_update(double update_start_time)
 {
     auto update_end_time = HighResolutionTime::unsafe_shared_current_time();
+    if (s_frame_stats.on())
+        s_frame_stats.add(RenderingUpdates, static_cast<i64>((update_end_time - update_start_time) * 1'000'000));
     m_rendering_scheduler_counters.update_microseconds += rendering_scheduler_duration_microseconds(update_end_time - update_start_time);
     m_running_rendering_task = false;
 
@@ -1521,7 +1534,13 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         auto lay_out_first = taken_layout == TakenLayout::UpToDate ? LocalNavigable::LayOutFirst::Yes : LocalNavigable::LayOutFirst::No;
         if (Core::StatsLog::the() && navigable && !navigable->needs_repaint())
             did_update_rendering(*doc);
-        if (!navigable || !navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::HTMLEventLoopRenderingUpdate, lay_out_first))
+        if (!navigable)
+            continue;
+        auto paint_began = s_frame_stats.begin();
+        auto painted = navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::HTMLEventLoopRenderingUpdate, lay_out_first);
+        if (painted && s_frame_stats.on())
+            s_frame_stats.end(Paints, paint_began);
+        if (!painted)
             continue;
         ++m_rendering_scheduler_counters.paints;
         note_rendering_trace_event("paint"sv);
