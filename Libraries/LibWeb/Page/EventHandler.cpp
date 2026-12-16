@@ -1306,7 +1306,14 @@ EventResult EventHandler::handle_mousewheel(CSSPixelPoint visual_viewport_positi
 
     // A wheel step is routed against the offsets the compositor holds now, which a step it just took may
     // have moved ahead of any rendering update.
+#ifdef AK_OS_POWEROS
+    // NB: The offsets the compositor holds this instant are asked for synchronously, from its thread, which paints
+    //     its frames: an event waits for the frame painted as it arrives. Where the compositor took the event's step,
+    //     the update it pushed for the step came ahead of the event, and is here.
+    m_navigable->adopt_pending_async_scroll_offsets(async_scroll_performed_default_action ? Compositing::AsyncScrollUpdateFreshness::Pushed : Compositing::AsyncScrollUpdateFreshness::FromCompositor);
+#else
     m_navigable->adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness::FromCompositor);
+#endif
 
     // The end of a gesture settles here once the compositor has had it, so that a snap scroll the compositor starts for
     // it is the scroll the settlement finds in flight rather than one of its own.
