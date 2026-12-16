@@ -257,7 +257,9 @@ const RESIZE_PADDING: i32 = 256;
 // itself, and keeps reading it until it has composited the replacement. A third store lets the compositor keep
 // rendering through that window instead of waiting for it.
 fn backing_store_count_for(publication: StorePublication) -> usize {
-    if cfg!(target_os = "macos") && publication != StorePublication::Unpublished {
+    // NB: On PowerOS the window hands the store it showed back only once it has shown the next, by way of the Hub,
+    //     which takes about as long as painting a frame: a third store keeps the compositor painting meanwhile.
+    if cfg!(any(target_os = "macos", target_vendor = "poweros")) && publication != StorePublication::Unpublished {
         return 3;
     }
     2
