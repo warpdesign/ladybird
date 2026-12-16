@@ -19,6 +19,8 @@
 
 // Last: the system's names are macros, which nothing of Ladybird's above may meet.
 #include <UI/PowerOS/System.h>
+#include <stdlib.h>
+#include <time.h>
 
 namespace Ladybird {
 
@@ -52,6 +54,43 @@ static constexpr int tab_radius = 7;
 static constexpr int icon_maximum_size = 16;
 // A tab this wide shows its close box whether the pointer is over it or not.
 static constexpr int tab_width_with_close = 110;
+
+// With LADYBIRD_FRAME_STATS set, what putting the page on the screen costs, told every two seconds a frame is shown
+// in: the frames, the microseconds this window spent handing each to the screen, and the pixels each changed.
+struct FrameStats {
+    bool on { getenv("LADYBIRD_FRAME_STATS") != nullptr };
+    u64 since_us { 0 };
+    u32 frames { 0 };
+    u64 spent_us { 0 };
+    u64 worst_us { 0 };
+    u64 pixels { 0 };
+
+    static u64 now_us()
+    {
+        timespec now {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        return static_cast<u64>(now.tv_sec) * 1'000'000 + static_cast<u64>(now.tv_nsec) / 1000;
+    }
+
+    void add(u64 began, u64 ended, Gfx::IntRect damage)
+    {
+        if (since_us == 0)
+            since_us = began;
+        ++frames;
+        auto spent = ended - began;
+        spent_us += spent;
+        worst_us = max(worst_us, spent);
+        pixels += static_cast<u64>(damage.width()) * static_cast<u64>(max(damage.height(), 0));
+        auto elapsed = ended - since_us;
+        if (elapsed < 2'000'000)
+            return;
+        auto per_second_tenths = frames * 10'000'000ull / elapsed;
+        warnln("Ladybird frames: {} in {} ms, {}.{} a second; {} us a frame handing it on, {} us at worst; {} Kpixels changed a frame",
+            frames, elapsed / 1000, per_second_tenths / 10, per_second_tenths % 10, spent_us / frames, worst_us, pixels / frames / 1000);
+        *this = {};
+    }
+};
+static FrameStats s_frame_stats;
 static constexpr int spinner_steps = 8;
 static constexpr auto spinner_step_interval = AK::Duration::from_milliseconds(90);
 
@@ -1878,6 +1917,12 @@ void BrowserWindow::flush_frame()
     auto damage = m_damage_everywhere ? whole : m_damage.intersected(whole);
     m_damage = {};
     m_damage_everywhere = false;
+
+    auto began = s_frame_stats.on ? FrameStats::now_us() : 0;
+    ScopeGuard counted = [&] {
+        if (s_frame_stats.on && !damage.is_empty())
+            s_frame_stats.add(began, FrameStats::now_us(), damage);
+    };
 
     auto& picture = *m_page_picture;
     if (show_page_picture(*bitmap, format, shown, damage)) {
