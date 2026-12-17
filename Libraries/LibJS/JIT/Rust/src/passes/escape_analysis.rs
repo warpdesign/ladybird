@@ -78,6 +78,11 @@ enum ObjectShape {
 
 type Shapes<'w> = ZoneMap<'w, NodeId, (ObjectShape, u32)>;
 
+/// How much of its zone the shapes at the ends of the blocks may take before every candidate escapes instead: they
+/// are as many as the blocks times the candidates, which in a large function is more memory than a machine of a few
+/// gigabytes has, all of it taken before the compile ends.
+const SHAPES_MEMORY_LIMIT: usize = if cfg!(target_vendor = "poweros") { 64 << 20 } else { usize::MAX };
+
 /// The analysis of one graph.
 struct Analysis<'w> {
     /// The allocations that may be replaced.
@@ -395,6 +400,12 @@ fn shapes_before_uses<'w>(
             }
         }
         exits[index] = Some(shapes);
+        if work.used() > SHAPES_MEMORY_LIMIT {
+            for candidate in candidates.iter() {
+                escaped.insert(candidate.index());
+            }
+            return before;
+        }
     }
     for (index, block) in graph.blocks.iter().enumerate() {
         for predecessor in block
