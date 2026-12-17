@@ -141,7 +141,14 @@ constexpr SkSamplingOptions to_skia_sampling_options(ScalingMode scaling_mode)
     case ScalingMode::Bilinear:
         return SkSamplingOptions(SkFilterMode::kLinear);
     case ScalingMode::BilinearMipmap:
+#ifdef AK_OS_POWEROS
+        // NB: On the CPU, mixing two levels of mipmaps samples an image twice for each pixel, and builds its mipmaps
+        //     even for an image barely scaled down. The nearest level, which Chromium's medium quality takes, samples
+        //     the image itself until it is scaled down to less than seven tenths of its size.
+        return SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNearest);
+#else
         return SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear);
+#endif
     case ScalingMode::NearestNeighbor:
         return SkSamplingOptions(SkFilterMode::kNearest);
     }
