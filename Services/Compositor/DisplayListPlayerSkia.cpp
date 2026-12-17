@@ -904,6 +904,122 @@ static Vector<SkColor4f> to_skia_gradient_colors(ReadonlySpan<Color> color_stop_
     return colors;
 }
 
+#ifdef AK_OS_POWEROS
+namespace {
+
+struct OklabColor {
+    float l;
+    float a;
+    float b;
+};
+
+float srgb_to_linear(float value)
+{
+    return value <= 0.04045f ? value / 12.92f : powf((value + 0.055f) / 1.055f, 2.4f);
+}
+
+float linear_to_srgb(float value)
+{
+    value = clamp(value, 0.0f, 1.0f);
+    return value <= 0.0031308f ? value * 12.92f : 1.055f * powf(value, 1.0f / 2.4f) - 0.055f;
+}
+
+OklabColor to_oklab(SkColor4f color)
+{
+    auto red = srgb_to_linear(color.fR);
+    auto green = srgb_to_linear(color.fG);
+    auto blue = srgb_to_linear(color.fB);
+    auto l = cbrtf(0.4122214708f * red + 0.5363325363f * green + 0.0514459929f * blue);
+    auto m = cbrtf(0.2119034982f * red + 0.6806995451f * green + 0.1073969566f * blue);
+    auto s = cbrtf(0.0883024619f * red + 0.2817188376f * green + 0.6299787005f * blue);
+    return {
+        0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s,
+        1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s,
+        0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s,
+    };
+}
+
+SkColor4f from_oklab(OklabColor color, float alpha)
+{
+    auto cube = [](float value) { return value * value * value; };
+    auto l = cube(color.l + 0.3963377774f * color.a + 0.2158037573f * color.b);
+    auto m = cube(color.l - 0.1055613458f * color.a - 0.0638541728f * color.b);
+    auto s = cube(color.l - 0.0894841775f * color.a - 1.2914855480f * color.b);
+    return {
+        linear_to_srgb(4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s),
+        linear_to_srgb(-1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s),
+        linear_to_srgb(-0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s),
+        alpha,
+    };
+}
+
+// The color a fraction of the way from one stop to the next, mixed in Oklab with premultiplied alpha.
+SkColor4f mixed_in_oklab(SkColor4f from, SkColor4f to, float fraction)
+{
+    auto from_oklab_color = to_oklab(from);
+    auto to_oklab_color = to_oklab(to);
+    auto alpha = from.fA + (to.fA - from.fA) * fraction;
+    if (alpha <= 0)
+        return { 0, 0, 0, 0 };
+    auto mix = [&](float from_value, float to_value) {
+        return (from_value * from.fA + (to_value * to.fA - from_value * from.fA) * fraction) / alpha;
+    };
+    return from_oklab({ mix(from_oklab_color.l, to_oklab_color.l), mix(from_oklab_color.a, to_oklab_color.a), mix(from_oklab_color.b, to_oklab_color.b) }, alpha);
+}
+
+bool srgb_mix_is_within_a_level(SkColor4f from, SkColor4f to, SkColor4f expected)
+{
+    constexpr float a_level = 1.0f / 255;
+    auto mid = [](float from_value, float to_value) { return (from_value + to_value) / 2; };
+    return fabsf(mid(from.fR * from.fA, to.fR * to.fA) - expected.fR * expected.fA) <= a_level
+        && fabsf(mid(from.fG * from.fA, to.fG * to.fA) - expected.fG * expected.fA) <= a_level
+        && fabsf(mid(from.fB * from.fA, to.fB * to.fA) - expected.fB * expected.fA) <= a_level;
+}
+
+}
+
+// NB: Skia mixes a gradient in Oklab, CSS's own default, on the CPU by converting every pixel from Oklab to sRGB, which
+//     takes several times as long as mixing in sRGB. Stops mixed in Oklab, as many between two stops as keep their sRGB
+//     mix within a level of the Oklab one, draw the same gradient mixed in sRGB.
+static void mix_oklab_gradient_into_srgb_stops(Vector<SkColor4f>& colors, ReadonlySpan<float>& positions, Vector<float>& positions_of_srgb_stops, SkGradient::Interpolation& interpolation)
+{
+    constexpr size_t most_stops_between_two = 64;
+    constexpr size_t most_stops_given = 16;
+    if (interpolation.fColorSpace != SkGradient::Interpolation::ColorSpace::kOKLab || colors.size() != positions.size() || colors.size() > most_stops_given)
+        return;
+    Vector<SkColor4f> srgb_colors;
+    for (size_t i = 0; i < colors.size(); ++i) {
+        if (i != 0) {
+            auto from = colors[i - 1];
+            auto to = colors[i];
+            size_t stops_between = 1;
+            if (positions[i] > positions[i - 1] && from != to) {
+                // As many evenly spread stops as mix within a level of Oklab halfway between any two of them.
+                for (stops_between = 2; stops_between < most_stops_between_two; stops_between *= 2) {
+                    bool within_a_level = true;
+                    for (size_t j = 0; j < stops_between && within_a_level; ++j) {
+                        auto fraction = [&](float step) { return step / stops_between; };
+                        within_a_level = srgb_mix_is_within_a_level(mixed_in_oklab(from, to, fraction(j)), mixed_in_oklab(from, to, fraction(j + 1)), mixed_in_oklab(from, to, fraction(j + 0.5f)));
+                    }
+                    if (within_a_level)
+                        break;
+                }
+            }
+            for (size_t j = 1; j < stops_between; ++j) {
+                auto fraction = static_cast<float>(j) / stops_between;
+                srgb_colors.append(mixed_in_oklab(from, to, fraction));
+                positions_of_srgb_stops.append(positions[i - 1] + (positions[i] - positions[i - 1]) * fraction);
+            }
+        }
+        srgb_colors.append(colors[i]);
+        positions_of_srgb_stops.append(positions[i]);
+    }
+    colors = move(srgb_colors);
+    positions = positions_of_srgb_stops.span();
+    interpolation.fColorSpace = SkGradient::Interpolation::ColorSpace::kSRGB;
+}
+#endif
+
 void DisplayListPlayerSkia::play_command(PaintLinearGradient const& command)
 {
     auto color_stop_colors = gradient_colors(command.color_stops);
@@ -929,6 +1045,10 @@ void DisplayListPlayerSkia::play_command(PaintLinearGradient const& command)
     auto tile_mode = command.color_stops.repeating ? SkTileMode::kRepeat : SkTileMode::kClamp;
     auto color_space = SkColorSpace::MakeSRGB();
     auto interpolation = to_skia_interpolation(command.interpolation_method);
+#ifdef AK_OS_POWEROS
+    Vector<float> positions_of_srgb_stops;
+    mix_oklab_gradient_into_srgb_stops(colors, color_stop_positions, positions_of_srgb_stops, interpolation);
+#endif
     SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, tile_mode, color_space }, interpolation };
     auto shader = SkShaders::LinearGradient(points.data(), gradient, &matrix);
 
@@ -1399,6 +1519,10 @@ void DisplayListPlayerSkia::play_command(PaintRadialGradient const& command)
 
     auto color_space = SkColorSpace::MakeSRGB();
     auto interpolation = to_skia_interpolation(command.interpolation_method);
+#ifdef AK_OS_POWEROS
+    Vector<float> positions_of_srgb_stops;
+    mix_oklab_gradient_into_srgb_stops(colors, color_stop_positions, positions_of_srgb_stops, interpolation);
+#endif
     SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, tile_mode, color_space }, interpolation };
     auto shader = SkShaders::RadialGradient(center, size.height(), gradient, &matrix);
 
@@ -1424,6 +1548,10 @@ void DisplayListPlayerSkia::play_command(PaintConicGradient const& command)
     matrix.setRotate(-90 + command.start_angle, center.x(), center.y());
     auto color_space = SkColorSpace::MakeSRGB();
     auto interpolation = to_skia_interpolation(command.interpolation_method);
+#ifdef AK_OS_POWEROS
+    Vector<float> positions_of_srgb_stops;
+    mix_oklab_gradient_into_srgb_stops(colors, color_stop_positions, positions_of_srgb_stops, interpolation);
+#endif
     SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, SkTileMode::kRepeat, color_space }, interpolation };
     // The stops' positions run from the first stop's fraction of a turn across as many turns as the gradient's span.
     auto start_degrees = command.first_stop_position * 360;
