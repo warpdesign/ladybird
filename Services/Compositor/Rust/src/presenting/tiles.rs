@@ -28,11 +28,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 const RASTER_SCRATCH_SURFACE_RELEASE_DELAY: Duration = Duration::from_milliseconds(1000);
-const TIME_SPARE_TILE_STAYS_POOLED_FOR_CONTENT_THAT_COMES_BACK: Duration = Duration::from_milliseconds(1000);
+// NB: On PowerOS tiles are rastered on the CPU, where one tile with a gradient or a scaled image takes a tenth of a
+//     second or more: a tile scrolled away stays pooled long enough for the page to be scrolled back to it.
+const TIME_SPARE_TILE_STAYS_POOLED_FOR_CONTENT_THAT_COMES_BACK: Duration =
+    Duration::from_milliseconds(if cfg!(target_vendor = "poweros") { 30_000 } else { 1000 });
 const TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE: Duration = Duration::from_milliseconds(1000);
 // Keep a pool of spare tile surfaces for smooth scrolling: as many as hold the pixels of the tiles the layers hold, so
 // that a frame which rasters every tile anew makes no surface, and always this few.
 const SPARE_SURFACE_COUNT_KEPT_OVER_PIXEL_BUDGET: usize = 4;
+// On PowerOS, as many spare tiles as this are kept even where the layers hold fewer tiles, so that a page scrolled a few
+// screens away and back finds its tiles pooled.
+const SPARE_TILE_COUNT_KEPT_UNDER_PIXEL_BUDGET: u64 = if cfg!(target_vendor = "poweros") { 32 } else { 0 };
 const SIZE_OF_TILE_SURFACE: IntSize = IntSize {
     width: TILE_WIDTH_IN_DEVICE_PIXELS + 2 * TILE_BORDER_IN_DEVICE_PIXELS,
     height: TILE_HEIGHT_IN_DEVICE_PIXELS + 2 * TILE_BORDER_IN_DEVICE_PIXELS,
@@ -639,7 +645,8 @@ impl LayerTiles {
             spare_tiles.sort_unstable();
             spare_tiles
         };
-        let spare_pixel_budget = pixel_count_of_surfaces_of_held_tiles;
+        let spare_pixel_budget = pixel_count_of_surfaces_of_held_tiles
+            .max(SPARE_TILE_COUNT_KEPT_UNDER_PIXEL_BUDGET * pixel_count_of(SIZE_OF_TILE_SURFACE));
         let mut pixel_count_of_spare_tiles: u64 = spare_tiles_least_recently_held_first
             .iter()
             .map(|(_, _, pixel_count)| pixel_count)
